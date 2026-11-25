@@ -24,6 +24,7 @@ require "fileutils"
 require "open3"
 require "securerandom"
 require "digest"
+require "tmpdir"
 
 default_platform(:ios)
 
@@ -36,7 +37,8 @@ APPSTORE_PROFILE_NAME = "com.codem0nky87.MultiSessionAIManager AppStore"
 PROJECT_ROOT = File.expand_path("..", __dir__)
 LOCAL_DISTRIBUTION_CERT = File.join(PROJECT_ROOT, "73GT6G2NZA.cer")
 LOCAL_DISTRIBUTION_KEY = File.join(PROJECT_ROOT, "73GT6G2NZA.p12")
-BUILD_KEYCHAIN_PATH = "/private/tmp/msam-build-signing.keychain-db"
+LOGIN_KEYCHAIN_PATH = File.expand_path("~/Library/Keychains/login.keychain-db")
+SIGNING_LOCK_PATH = File.expand_path("~/Library/Keychains/.msam-build-signing.lock")
 
 def run_command(*args, error_label: nil)
   stdout, stderr, status = Open3.capture3(*args)
@@ -45,16 +47,58 @@ def run_command(*args, error_label: nil)
   UI.user_error!("#{error_label || args.join(' ')} failed\n#{stdout}#{stderr}")
 end
 
-def install_local_distribution_identity
-  return unless File.exist?(LOCAL_DISTRIBUTION_CERT) && File.exist?(LOCAL_DISTRIBUTION_KEY)
+def with_build_keychain
+  File.open(SIGNING_LOCK_PATH, File::RDWR | File::CREAT, 0o600) do |lock|
+    UI.user_error!("Another MSAM build is using the signing keychain") unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    unless File.exist?(LOCAL_DISTRIBUTION_CERT) && File.exist?(LOCAL_DISTRIBUTION_KEY)
+      yield nil
+      next
+    end
 
+    UI.user_error!("Cannot restore the login keychain: it does not exist") unless File.file?(LOGIN_KEYCHAIN_PATH)
+    search_list = run_command("security", "list-keychains", "-d", "user").lines.map do |line|
+      match = /\A\s*"([^"]+)"\s*\z/.match(line)
+      UI.user_error!("Cannot safely snapshot the user's keychain search list") unless match
+      match[1]
+    end
+
+    Dir.mktmpdir("msam-build-signing-", "/private/tmp") do |dir|
+      begin
+        path = File.join(dir, "msam-build-signing.keychain-db")
+        install_local_distribution_identity(path)
+        run_command("security", "list-keychains", "-d", "user", "-s", path, *search_list)
+        run_command("security", "default-keychain", "-d", "user", "-s", path)
+        yield path
+      ensure
+        # Try both restorations, even if the first fails. Do not mask a build error.
+        original_error = $!
+        restore_errors = []
+        Thread.handle_interrupt(SignalException => :never) do
+          [ ["default-keychain", "-d", "user", "-s", LOGIN_KEYCHAIN_PATH],
+            ["list-keychains", "-d", "user", "-s", *search_list] ].each do |args|
+            begin
+              run_command("security", *args)
+            rescue StandardError => error
+              restore_errors << error
+            end
+          end
+        end
+        unless restore_errors.empty?
+          message = "Could not restore the login default and/or original keychain search list; check Keychain Access before another build."
+          original_error ? UI.error(message) : UI.user_error!(message)
+        end
+      end
+    end
+  end
+end
+
+def install_local_distribution_identity(path)
   password = "msam-#{SecureRandom.uuid}"
-  FileUtils.rm_f(BUILD_KEYCHAIN_PATH)
 
-  run_command("security", "create-keychain", "-p", password, BUILD_KEYCHAIN_PATH,
+  run_command("security", "create-keychain", "-p", password, path,
               error_label: "security create-keychain")
-  run_command("security", "set-keychain-settings", "-lut", "21600", BUILD_KEYCHAIN_PATH)
-  run_command("security", "unlock-keychain", "-p", password, BUILD_KEYCHAIN_PATH,
+  run_command("security", "set-keychain-settings", "-lut", "21600", path)
+  run_command("security", "unlock-keychain", "-p", password, path,
               error_label: "security unlock-keychain")
 
   wwdr_sources = [
@@ -67,26 +111,19 @@ def install_local_distribution_identity
     wwdr_certs << stdout if status.success?
   end
   unless wwdr_certs.empty?
-    wwdr_pem = "/tmp/msam-wwdr.pem"
+    wwdr_pem = File.join(File.dirname(path), "msam-wwdr.pem")
     File.write(wwdr_pem, wwdr_certs)
-    run_command("security", "import", wwdr_pem, "-k", BUILD_KEYCHAIN_PATH, "-A")
+    run_command("security", "import", wwdr_pem, "-k", path, "-A")
     FileUtils.rm_f(wwdr_pem)
   end
 
-  run_command("security", "import", LOCAL_DISTRIBUTION_CERT, "-k", BUILD_KEYCHAIN_PATH, "-A")
-  run_command("security", "import", LOCAL_DISTRIBUTION_KEY, "-k", BUILD_KEYCHAIN_PATH, "-f", "openssl", "-A")
+  run_command("security", "import", LOCAL_DISTRIBUTION_CERT, "-k", path, "-A")
+  run_command("security", "import", LOCAL_DISTRIBUTION_KEY, "-k", path, "-f", "openssl", "-A")
   run_command("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
-              "-s", "-k", password, BUILD_KEYCHAIN_PATH,
+              "-s", "-k", password, path,
               error_label: "security set-key-partition-list")
 
-  current_keychains = run_command("security", "list-keychains", "-d", "user")
-                      .scan(/"([^"]+)"/)
-                      .flatten
-                      .reject { |path| path == BUILD_KEYCHAIN_PATH || path == "/tmp/msam-build-signing.keychain-db" }
-  run_command("security", "list-keychains", "-d", "user", "-s", BUILD_KEYCHAIN_PATH, *current_keychains)
-  run_command("security", "default-keychain", "-s", BUILD_KEYCHAIN_PATH)
-
-  identities = run_command("security", "find-identity", "-v", "-p", "codesigning", BUILD_KEYCHAIN_PATH)
+  identities = run_command("security", "find-identity", "-v", "-p", "codesigning", path)
   UI.user_error!("Imported local distribution key, but no valid codesigning identity was found") unless identities.include?("Apple Distribution")
   UI.message("Using local distribution identity from #{LOCAL_DISTRIBUTION_CERT}")
 end
@@ -127,63 +164,64 @@ platform :ios do
     set_info_plist_value(path: PLIST, key: "CFBundleVersion", value: build_number)
     UI.message("Build number #{build_number}")
 
-    install_local_distribution_identity
+    with_build_keychain do
 
-    # Create/install an Apple Distribution cert only when this Mac does not
-    # already have the org distribution identity. Re-importing an existing cert
-    # can fail in non-interactive shells when the keychain prompts for access.
-    distribution_identity = "Apple Distribution: SWART CYBER SECURITY SYSTEMS (PTY) LTD (QPSC76D8WL)"
-    identities = `security find-identity -v -p codesigning`
-    if identities.include?(distribution_identity)
-      UI.message("Using installed signing identity: #{distribution_identity}")
-    else
-      cert(api_key: api_key)
-    end
+      # Create/install an Apple Distribution cert only when this Mac does not
+      # already have the org distribution identity. Re-importing an existing cert
+      # can fail in non-interactive shells when the keychain prompts for access.
+      distribution_identity = "Apple Distribution: SWART CYBER SECURITY SYSTEMS (PTY) LTD (QPSC76D8WL)"
+      identities = run_command("security", "find-identity", "-v", "-p", "codesigning")
+      if identities.include?(distribution_identity)
+        UI.message("Using installed signing identity: #{distribution_identity}")
+      else
+        cert(api_key: api_key)
+      end
 
-    get_provisioning_profile(
-      api_key: api_key,
-      app_identifier: APP_IDENTIFIER,
-      team_id: TEAM_ID,
-      provisioning_name: APPSTORE_PROFILE_NAME,
-      filename: "MultiSessionAIManager_AppStore.mobileprovision",
-      output_path: "build/profiles",
-      force: false
-    )
-    appstore_profile_name = lane_context[SharedValues::SIGH_NAME]
-    UI.message("Using provisioning profile: #{appstore_profile_name}")
+      get_provisioning_profile(
+        api_key: api_key,
+        app_identifier: APP_IDENTIFIER,
+        team_id: TEAM_ID,
+        provisioning_name: APPSTORE_PROFILE_NAME,
+        filename: "MultiSessionAIManager_AppStore.mobileprovision",
+        output_path: "build/profiles",
+        force: false
+      )
+      appstore_profile_name = lane_context[SharedValues::SIGH_NAME]
+      UI.message("Using provisioning profile: #{appstore_profile_name}")
 
-    update_code_signing_settings(
-      path: PROJECT,
-      use_automatic_signing: false,
-      team_id: TEAM_ID,
-      targets: [SCHEME],
-      build_configurations: ["Release"],
-      code_sign_identity: "Apple Distribution",
-      profile_name: appstore_profile_name,
-      bundle_identifier: APP_IDENTIFIER
-    )
+      update_code_signing_settings(
+        path: PROJECT,
+        use_automatic_signing: false,
+        team_id: TEAM_ID,
+        targets: [SCHEME],
+        build_configurations: ["Release"],
+        code_sign_identity: "Apple Distribution",
+        profile_name: appstore_profile_name,
+        bundle_identifier: APP_IDENTIFIER
+      )
 
-    # The API-backed steps above install the identity/profile before building.
-    # Export with those explicit manual-signing assets; asking Xcode to refresh
-    # provisioning again can break noninteractive exports on a restored Mac.
+      # The API-backed steps above install the identity/profile before building.
+      # Export with those explicit manual-signing assets; asking Xcode to refresh
+      # provisioning again can break noninteractive exports on a restored Mac.
 
-    build_app(
-      project: PROJECT,
-      scheme: SCHEME,
-      configuration: "Release",
-      output_directory: "build",
-      export_method: "app-store",
-      export_options: {
-        method: "app-store",
-        teamID: TEAM_ID,
-        signingStyle: "manual",
-        provisioningProfiles: {
-          APP_IDENTIFIER => appstore_profile_name
+      build_app(
+        project: PROJECT,
+        scheme: SCHEME,
+        configuration: "Release",
+        output_directory: "build",
+        export_method: "app-store",
+        export_options: {
+          method: "app-store",
+          teamID: TEAM_ID,
+          signingStyle: "manual",
+          provisioningProfiles: {
+            APP_IDENTIFIER => appstore_profile_name
+          }
         }
-      }
-    )
+      )
 
-    UI.success("Exported TestFlight build #{build_number} to #{lane_context[SharedValues::IPA_OUTPUT_PATH]}")
+      UI.success("Exported TestFlight build #{build_number} to #{lane_context[SharedValues::IPA_OUTPUT_PATH]}")
+    end
   end
 
   desc "Upload the existing signed IPA and wait for TestFlight processing (internal)"
