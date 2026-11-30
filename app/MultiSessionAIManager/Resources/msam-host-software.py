@@ -152,7 +152,10 @@ def package_install(tool):
                     'rustc': 'Rustlang.Rustup', 'cc': 'Microsoft.VisualStudio.2022.BuildTools'}
         package = packages.get(tool)
         if not package or not executable('winget'):
-            raise RuntimeError('Install {} on this Windows host, then retry; no supported package installer is available.'.format(tool))
+            named = {'cc': 'the Visual Studio C++ build tools', 'cargo': 'Rust (rustup)', 'rustc': 'Rust (rustup)',
+                     'git': 'Git for Windows', 'node': 'Node.js', 'npm': 'Node.js', 'go': 'Go'}.get(tool, tool)
+            raise RuntimeError('Install {} on this Windows host, then retry. It cannot be installed from here: {}.'.format(
+                named, 'winget has no package for it' if executable('winget') else 'this host has no winget'))
         args = ['winget', 'install', '--id', package, '--exact', '--silent',
                 '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity']
         if tool == 'cc':
@@ -349,21 +352,26 @@ def plugin_metadata(source, ref=None):
         return manifest, files, commit
 
 
-def plugin_dependencies(manifest, files):
-    required = ['git']
-    aliases = {'python': 'python3', '/bin/sh': None, 'sh': None, 'powershell': None,
-               'powershell.exe': None, 'pwsh': None, 'cmd': None, 'cmd.exe': None}
-    for item in manifest.get('build', []) + manifest.get('startup', []) + manifest.get('actions', []):
-        if SYSTEM not in item.get('platforms', [SYSTEM]):
-            continue
-        command = item.get('command', [])
-        if command:
-            name = command[0]
-            if name.startswith(('./', '.\\')):
+BUILD_TOOLS = {'cargo', 'rustc', 'go', 'npm', 'pnpm', 'yarn', 'bun', 'make', 'cmake', 'zig'}
+SHELLS = {'python': 'python3', '/bin/sh': None, 'sh': None, 'powershell': None,
+          'powershell.exe': None, 'pwsh': None, 'pwsh.exe': None, 'cmd': None, 'cmd.exe': None}
+
+
+def plugin_commands(manifest, kinds):
+    """The program each of the plugin's commands starts on this host, or None for one of its own files."""
+    for kind in kinds:
+        for item in manifest.get(kind, []):
+            if SYSTEM not in item.get('platforms', [SYSTEM]):
                 continue
-            tool = aliases.get(name, Path(name).name)
-            if tool:
-                required.append(tool)
+            command = item.get('command', [])
+            if command:
+                name = command[0]
+                yield None if name.startswith(('./', '.\\')) else SHELLS.get(name, Path(name).name)
+
+
+def source_toolchain(files):
+    """What compiling the plugin's source takes, going by the files its repository holds."""
+    required = []
     if 'Cargo.toml' in files:
         required += ['cc', 'cargo', 'rustc']
         if 'openssl-sys' in files.get('Cargo.lock', ''):
@@ -376,7 +384,42 @@ def plugin_dependencies(manifest, files):
             required.append(manager)
     if 'go.mod' in files:
         required.append('go')
+    return required
+
+
+def build_kind(manifest):
+    """How the plugin is built on this host when Herdr installs it.
+
+    'tool': a build step starts a build tool itself, so the toolchain is needed.
+    'script': the build steps are scripts. A script decides for itself what it
+    needs and commonly downloads a ready-made program, so the toolchain is only
+    worth installing once such an install has failed.
+    None: nothing is built here.
+    """
+    programs = list(plugin_commands(manifest, ['build']))
+    if any(program in BUILD_TOOLS for program in programs):
+        return 'tool'
+    return 'script' if programs else None
+
+
+def plugin_dependencies(manifest, files, toolchain=False):
+    """What must be on the host before Herdr installs the plugin.
+
+    The source toolchain is part of it when a build step calls a build tool, or
+    when `toolchain` asks for it because a scripted build has already failed.
+    """
+    required = ['git'] + [program for program in plugin_commands(manifest, ['build', 'startup', 'actions']) if program]
+    kind = build_kind(manifest)
+    if kind == 'tool' or (kind == 'script' and toolchain):
+        required += source_toolchain(files)
     return list(dict.fromkeys(required))
+
+
+def deferred_toolchain(manifest, files):
+    """The source toolchain a scripted build may turn out to need and this host lacks."""
+    if build_kind(manifest) != 'script':
+        return []
+    return [tool for tool in dict.fromkeys(source_toolchain(files)) if not has_tool(tool)]
 
 
 def plugin_tracking_path(plugin_id, source, commit):
@@ -400,17 +443,20 @@ def remember_plugin_ref(plugin_id, source, commit, ref):
             os.unlink(temporary)
 
 
-def prepare_plugin(source, ref=None, tracking_ref=None):
+def prepare_plugin(source, ref=None, tracking_ref=None, toolchain=False):
     valid_source(source, tracking_ref)
     manifest, files, commit = plugin_metadata(source, ref)
-    dependencies = plugin_dependencies(manifest, files)
+    dependencies = plugin_dependencies(manifest, files, toolchain)
     unsupported = [x for x in dependencies if x not in TOOLS and not executable(x)]
     if unsupported:
         raise RuntimeError('Install these plugin dependencies on the host before retrying: ' + ', '.join(unsupported))
     results = ensure_tools(dependencies)
     selected_ref = tracking_ref or (ref if ref and not re.fullmatch('[0-9a-fA-F]{40}', ref) else None)
     remember_plugin_ref(manifest['id'], source, commit, selected_ref)
-    return {'source': source, 'ref': commit, 'pluginID': manifest['id'], 'dependencies': results}
+    # Not installed yet: Herdr's install is tried without them first.
+    deferred = [] if toolchain else deferred_toolchain(manifest, files)
+    return {'source': source, 'ref': commit, 'pluginID': manifest['id'], 'dependencies': results,
+            'deferred': deferred}
 
 
 def herdr_json(args):
@@ -559,11 +605,154 @@ def keybinding_state(config, plugin, action):
     return {'state': 'ready', 'detail': 'Key bindings verified on this host.'}
 
 
+def herdr_config_path():
+    """Herdr's config file. On Windows it is under %APPDATA%, not ~/.config."""
+    override = os.environ.get('HERDR_CONFIG_PATH', '').strip()
+    if override:
+        return Path(override)
+    if SYSTEM == 'windows':
+        return Path(os.environ.get('APPDATA') or str(HOME_DIR / 'AppData/Roaming')) / 'herdr/config.toml'
+    return Path(os.environ.get('XDG_CONFIG_HOME') or str(HOME_DIR / '.config')) / 'herdr/config.toml'
+
+
+FILE_VIEWER = 'herdr-file-viewer'
+TRANSFER_MARKER = '# Added by MSAM'
+# What the viewer starts for `O` on a Windows host. Kept to plain ASCII: Windows
+# PowerShell reads a script without a byte order mark in the system code page.
+WINDOWS_SEND_SCRIPT = r"""# msam-send -- queue a file for transfer to the iPad (AI Manager).
+#
+# Installed by AI Manager and set as the herdr-file-viewer plugin's `open`
+# command, so pressing O on a file in the viewer queues it. The viewer passes
+# the selected path as the last argument and starts no shell.
+$folder = Join-Path $env:USERPROFILE '.msam'
+[void][System.IO.Directory]::CreateDirectory($folder)
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+foreach ($argument in $args) {
+    try { $path = [System.IO.Path]::GetFullPath([string]$argument) } catch { continue }
+    # Only a file that is there: the iPad can do nothing with a folder.
+    if (-not [System.IO.File]::Exists($path)) { continue }
+    [System.IO.File]::AppendAllText((Join-Path $folder 'outbox'), $path + "`n", $utf8)
+}
+"""
+
+
+def file_viewer_bindings():
+    # Herdr wants every action id unique, so the viewer's Windows actions carry a suffix.
+    suffix = '-windows' if SYSTEM == 'windows' else ''
+    return [{'key': 'prefix+f', 'command': FILE_VIEWER + '.open-file-viewer' + suffix},
+            {'key': 'prefix+shift+f', 'command': FILE_VIEWER + '.open-file-viewer-tab' + suffix}]
+
+
+def windows_send_script():
+    return HOME_DIR / '.local/bin/msam-send.ps1'
+
+
+def send_command():
+    """The viewer's `open` value that queues a file for the iPad on this host."""
+    if SYSTEM == 'windows':
+        # The viewer splits this on spaces, keeps what is in double quotes together and starts no shell.
+        return 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}"'.format(windows_send_script())
+    return 'msam-send'
+
+
+def send_installed():
+    return windows_send_script().is_file() if SYSTEM == 'windows' else bool(executable('msam-send'))
+
+
+def file_viewer_config():
+    """The viewer's own config file, in the folder Herdr gives the plugin."""
+    lines = run([executable('herdr'), 'plugin', 'config-dir', FILE_VIEWER]).stdout.split('\n')
+    directory = next((line.strip() for line in reversed(lines) if line.strip()), '')
+    if not directory:
+        raise RuntimeError('Herdr did not say where the file viewer keeps its config.')
+    return Path(directory) / 'config.toml'
+
+
+def transfer_state(config):
+    """Whether pressing O in the file viewer sends the file to the iPad, checked on the host."""
+    state = keybinding_state(config, FILE_VIEWER, {'id': 'msam-file-transfer', 'checks': file_viewer_bindings()})
+    if state['state'] != 'ready':
+        return state
+    opened = read_toml(file_viewer_config()).get('open')
+    if opened not in (None, send_command()):
+        return {'state': 'conflict', 'detail': 'The file viewer has another open command configured.'}
+    if opened is None or not send_installed():
+        return {'state': 'missing', 'detail': 'File transfer command is not configured.'}
+    return state
+
+
+def toml_string(value):
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def read_text(path):
+    return path.read_bytes().decode('utf-8-sig') if path.is_file() else ''
+
+
+def write_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + '.msam-new')
+    temporary.write_bytes(text.encode('utf-8'))
+    os.replace(str(temporary), str(path))
+
+
+def setup_file_transfer():
+    """Windows: bind the viewer's keys, install the send script and point `open` at it.
+
+    Unix hosts are set up by the app with shell commands. Nothing a person chose
+    is replaced: a key or an `open` command that is already taken is an error.
+    """
+    if SYSTEM != 'windows':
+        raise RuntimeError('This setup step is for Windows hosts.')
+    if not executable('herdr'):
+        raise RuntimeError('Herdr is not installed on this host')
+    toml = toml_module()
+
+    path = herdr_config_path()
+    text = read_text(path)
+    config = toml.loads(text)
+    state = keybinding_state(config, FILE_VIEWER, {'id': 'msam-file-transfer', 'checks': file_viewer_bindings()})
+    if state['state'] == 'conflict':
+        raise RuntimeError(state['detail'])
+    bound = {(x.get('key'), x.get('command')) for x in config.get('keys', {}).get('command', [])}
+    titles = ['open file viewer in split', 'open file viewer in tab']
+    stanzas = ['[[keys.command]]\nkey = {}\ntype = "plugin_action"\ncommand = {}\ndescription = {}\n'.format(
+                   toml_string(binding['key']), toml_string(binding['command']), toml_string(title))
+               for binding, title in zip(file_viewer_bindings(), titles)
+               if (binding['key'], binding['command']) not in bound]
+    if stanzas:
+        newline = '\r\n' if '\r\n' in text else '\n'
+        added = '\n'.join([TRANSFER_MARKER + ': ' + FILE_VIEWER] + stanzas).replace('\n', newline)
+        updated = text + ('' if not text or text.endswith('\n') else newline) + (newline if text else '') + added
+        toml.loads(updated)  # never leave Herdr a config it cannot read
+        write_text(path, updated)
+
+    script = windows_send_script()
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_bytes(WINDOWS_SEND_SCRIPT.replace('\n', '\r\n').encode('ascii'))
+
+    viewer = file_viewer_config()
+    text = read_text(viewer)
+    opened = toml.loads(text).get('open')
+    if opened not in (None, send_command()):
+        raise RuntimeError('The file viewer already has an open command, so it was left alone: ' + str(viewer))
+    if opened is None:
+        # At the top: a key written after a [table] header would belong to that table.
+        newline = '\r\n' if '\r\n' in text else '\n'
+        updated = (TRANSFER_MARKER + ': press O on a file in the viewer to send it to the iPad.' + newline
+                   + 'open = ' + toml_string(send_command()) + newline + (newline if text else '') + text)
+        toml.loads(updated)
+        write_text(viewer, updated)
+
+    # A server that is not running reads the config when it starts.
+    run([executable('herdr'), 'server', 'reload-config'], timeout=30, check=False)
+    return {'transfer': dict(transfer_state(toml.loads(read_text(path))),
+                             keys='bound' if stanzas else 'already', configPath=str(viewer))}
+
+
 def plugin_setup_status():
     plugins = herdr_json(['plugin', 'list', '--json']).get('plugins', [])
-    config_path = Path(os.environ.get('HERDR_CONFIG_PATH') or
-                       str(Path(os.environ.get('XDG_CONFIG_HOME', str(HOME_DIR / '.config'))) / 'herdr/config.toml'))
-    config = read_toml(config_path)
+    config = read_toml(herdr_config_path())
     results = []
     for plugin in plugins:
         plugin_id = plugin['plugin_id']
@@ -600,21 +789,8 @@ def plugin_setup_status():
             if not plugin.get('enabled', True):
                 state = {'state': 'disabled', 'detail': 'Enable the plugin before configuring it.'}
             actions.append(dict(state, id=action['id']))
-        if plugin_id == 'herdr-file-viewer':
-            if SYSTEM == 'windows':
-                transfer = {'state': 'unverified', 'detail': 'File transfer setup is not supported on Windows yet.'}
-            else:
-                transfer = keybinding_state(config, plugin_id, {'id': 'msam-file-transfer', 'checks': [
-                    {'key': 'prefix+f', 'command': 'herdr-file-viewer.open-file-viewer'},
-                    {'key': 'prefix+shift+f', 'command': 'herdr-file-viewer.open-file-viewer-tab'}]})
-                if transfer['state'] == 'ready':
-                    directory = run([executable('herdr'), 'plugin', 'config-dir', plugin_id]).stdout.strip()
-                    viewer = read_toml(Path(directory) / 'config.toml')
-                    opened = viewer.get('open')
-                    if opened not in (None, 'msam-send'):
-                        transfer = {'state': 'conflict', 'detail': 'The file viewer has another open command configured.'}
-                    elif opened != 'msam-send' or not executable('msam-send'):
-                        transfer = {'state': 'missing', 'detail': 'File transfer command is not configured.'}
+        if plugin_id == FILE_VIEWER:
+            transfer = transfer_state(config)
             if not plugin.get('enabled', True):
                 transfer = {'state': 'disabled', 'detail': 'Enable the plugin before configuring file transfer.'}
             actions.append(dict(transfer, id='msam-file-transfer'))
@@ -625,10 +801,11 @@ def plugin_setup_status():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('operation', choices=['agents', 'install-agent', 'prepare-plugin', 'plugin-status',
-                                              'plugin-updates', 'herdr-release'])
+                                              'plugin-updates', 'herdr-release', 'file-transfer'])
     parser.add_argument('target', nargs='?')
     parser.add_argument('--ref')
     parser.add_argument('--tracking-ref')
+    parser.add_argument('--toolchain', action='store_true')
     args = parser.parse_args()
     try:
         if args.operation == 'agents':
@@ -638,11 +815,13 @@ def main():
                 raise ValueError('Unknown AI agent')
             result = {'agents': [install_agent(args.target)]}
         elif args.operation == 'prepare-plugin':
-            result = prepare_plugin(args.target, args.ref, args.tracking_ref)
+            result = prepare_plugin(args.target, args.ref, args.tracking_ref, args.toolchain)
         elif args.operation == 'plugin-updates':
             result = plugin_updates()
         elif args.operation == 'herdr-release':
             result = herdr_release()
+        elif args.operation == 'file-transfer':
+            result = setup_file_transfer()
         else:
             result = plugin_setup_status()
         print('MSAM_SOFTWARE=' + json.dumps(result), flush=True)

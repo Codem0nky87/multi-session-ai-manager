@@ -73,7 +73,13 @@ final class HerdrInstaller {
         home = Path(os.path.expanduser('~'))
         override = os.environ.get('HERDR_CONFIG_PATH', '').strip()
         xdg = os.environ.get('XDG_CONFIG_HOME', '').strip()
-        cfg = Path(override) if override else Path(xdg or str(home / '.config')) / 'herdr' / 'config.toml'
+        if override:
+            cfg = Path(override)
+        elif os.name == 'nt':
+            # Herdr on Windows keeps its config under %APPDATA%, not ~/.config.
+            cfg = Path(os.environ.get('APPDATA') or str(home / 'AppData' / 'Roaming')) / 'herdr' / 'config.toml'
+        else:
+            cfg = Path(xdg or str(home / '.config')) / 'herdr' / 'config.toml'
 
         def check():
             try:

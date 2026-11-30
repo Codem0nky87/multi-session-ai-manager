@@ -310,9 +310,8 @@ final class HerdrPluginManagerModel {
             }
             let plan = try await HostSoftwareProvisioning.preparePlugin(source: source, ref: ref, using: service)
             operation?.step = "Dependencies verified. Installing and activating the plugin…"
-            installed = try await HerdrPluginManagement.install(
-                source: source, ref: plan.ref, expectedPluginID: plan.pluginID, using: service
-            )
+            installed = try await install(plan, source: source, ref: ref, trackingRef: nil,
+                                          desiredEnabled: true, using: service)
             pluginUpdates.removeValue(forKey: plan.pluginID)
             listState = .loaded
             operation?.step = "Verifying setup actions on this host…"
@@ -333,6 +332,75 @@ final class HerdrPluginManagerModel {
         } catch {
             errorMessage = Self.message(for: error)
         }
+    }
+
+    /// Lets Herdr install the prepared plugin, and installs build tools only when
+    /// that has failed.
+    ///
+    /// A plugin that builds with a script of its own usually downloads a
+    /// ready-made program, so the compiler and toolchain its source would need
+    /// are not asked of the host beforehand: on a Windows host that would be
+    /// Visual Studio's build tools, for a plugin that never compiles anything.
+    /// When the install fails and such tools are missing, they are installed
+    /// and the install is tried once more.
+    ///
+    /// - Parameters:
+    ///   - ref: what the plan was prepared with, so that preparing again records
+    ///     the same branch or tag for later update checks.
+    ///   - trackingRef: likewise.
+    private func install(_ plan: PluginDependencyPlan, source: String, ref: String?, trackingRef: String?,
+                         desiredEnabled: Bool, using service: SSHService) async throws -> [InstalledPlugin] {
+        let first: HerdrPluginManagement.Failure
+        do {
+            return try await HerdrPluginManagement.install(
+                source: source, ref: plan.ref, expectedPluginID: plan.pluginID,
+                desiredEnabled: desiredEnabled, using: service
+            )
+        } catch let failure as HerdrPluginManagement.Failure {
+            first = failure
+        }
+        // Only an install that ran and failed is worth build tools.
+        switch first {
+        case .installFailed, .buildToolchainMissing: break
+        default: throw first
+        }
+        let tools = plan.deferred ?? []
+        guard !tools.isEmpty else { throw first }
+
+        let named = tools.joined(separator: ", ")
+        operation?.step = "The plugin needs building on this host. Installing build tools (\(named))…"
+        let again: PluginDependencyPlan
+        do {
+            again = try await HostSoftwareProvisioning.preparePlugin(
+                source: source, ref: ref, trackingRef: trackingRef, toolchain: true, using: service
+            )
+        } catch {
+            // The older, narrower installer stays on offer for the one tool it knows.
+            if case .buildToolchainMissing(let tool, _) = first,
+               let known = BuildToolchainInstaller.Tool(rawValue: tool) {
+                missingToolchain = (known, source, ref)
+            }
+            throw HerdrPluginManagement.Failure.installFailed(
+                Self.reason(of: first)
+                    + "\nThe build tools it may need (\(named)) could not be installed either: "
+                    + error.localizedDescription
+            )
+        }
+        guard again.pluginID == plan.pluginID, again.ref == plan.ref else {
+            throw HerdrPluginManagement.Failure.installFailed(
+                "The plugin changed upstream while its build tools were being installed. Try again.")
+        }
+        operation?.step = "Build tools installed. Installing the plugin again…"
+        return try await HerdrPluginManagement.install(
+            source: source, ref: plan.ref, expectedPluginID: plan.pluginID,
+            desiredEnabled: desiredEnabled, using: service
+        )
+    }
+
+    /// Why an install failed, without the "Install failed:" its message starts with.
+    private static func reason(of failure: HerdrPluginManagement.Failure) -> String {
+        if case .installFailed(let reason) = failure { return reason }
+        return message(for: failure)
     }
 
     func update(_ plugin: InstalledPlugin) async {
@@ -358,10 +426,8 @@ final class HerdrPluginManagerModel {
                 throw HerdrPluginManagement.Failure.installFailed("The update's plugin identity or revision changed. Refresh and try again.")
             }
             operation?.step = "Dependencies verified. Updating the plugin…"
-            installed = try await HerdrPluginManagement.install(
-                source: update.source, ref: commit, expectedPluginID: plugin.pluginID,
-                desiredEnabled: plugin.enabled, using: service
-            )
+            installed = try await install(plan, source: update.source, ref: commit, trackingRef: update.trackingRef,
+                                          desiredEnabled: plugin.enabled, using: service)
             pluginUpdates.removeValue(forKey: plugin.pluginID)
             listState = .loaded
             operation?.step = "Verifying setup actions on this host…"
@@ -545,14 +611,21 @@ final class HerdrPluginManagerModel {
                 errorMessage = actionStatus("msam-file-transfer", pluginID: plugin.pluginID)?.detail ?? setupCheckError
                 return
             }
-            let keys = try await HerdrPluginInstaller.bindKeys(using: service)
-            if keys.keybind == .conflict {
-                notes.append("`prefix+f` was already bound, so it was left alone.")
-            }
-            let send = try await MSAMSendInstaller.install(using: service)
-            if send.configOutcome == .conflict {
-                notes.append("The viewer's `open` command was already set, so it was left alone: "
-                             + send.configPath)
+            if service.isWindows {
+                // Nothing of the Unix setup below runs there: it is shell script
+                // throughout. The host helper does the same three things itself.
+                let setup = try await HostSoftwareProvisioning.setUpFileTransfer(using: service)
+                if !setup.isReady { notes.append(setup.detail) }
+            } else {
+                let keys = try await HerdrPluginInstaller.bindKeys(using: service)
+                if keys.keybind == .conflict {
+                    notes.append("`prefix+f` was already bound, so it was left alone.")
+                }
+                let send = try await MSAMSendInstaller.install(using: service)
+                if send.configOutcome == .conflict {
+                    notes.append("The viewer's `open` command was already set, so it was left alone: "
+                                 + send.configPath)
+                }
             }
         } catch {
             errorMessage = Self.message(for: error)

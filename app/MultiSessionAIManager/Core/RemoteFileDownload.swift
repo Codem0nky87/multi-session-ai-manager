@@ -7,9 +7,12 @@ struct IncomingFile: Equatable, Identifiable {
     let data: Data
 
     var id: String { remotePath }
-    var displayName: String { (remotePath as NSString).lastPathComponent }
+    /// The file's own name. A Windows host names it with backslashes.
+    var displayName: String {
+        String(remotePath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last ?? Substring(remotePath))
+    }
     var byteCount: Int { data.count }
-    var fileExtension: String { (remotePath as NSString).pathExtension.lowercased() }
+    var fileExtension: String { (displayName as NSString).pathExtension.lowercased() }
 }
 
 /// Brings a file the other way: host -> iPad.
@@ -68,6 +71,25 @@ enum RemoteFileDownload {
             """
     }
 
+    /// The same watch for a Windows host, where nothing of the above exists.
+    ///
+    /// It is the bundled `msam-outbox-watch.ps1`, sent whole on one command line
+    /// to an exec channel with no terminal: a Windows pseudo-console redraws what
+    /// a program prints, and would wrap a long path at the terminal's width.
+    static func windowsWatchCommand(identity: String) throws -> String {
+        let script = String(decoding: try HostServiceInstaller.resource("msam-outbox-watch.ps1"), as: UTF8.self)
+        return WindowsShell.command("$identity='\(sanitizedIdentity(identity))'\n" + compactPowerShell(script))
+    }
+
+    /// A PowerShell script without its comment lines and indentation, to fit
+    /// the command line cmd.exe allows (8191 characters, after encoding).
+    static func compactPowerShell(_ script: String) -> String {
+        script.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            .joined(separator: "\n")
+    }
+
     /// The identity reaches a shell command and a filename, so it is reduced to
     /// characters that need no quoting in either.
     static func sanitizedIdentity(_ raw: String) -> String {
@@ -109,8 +131,13 @@ enum RemoteFileDownload {
     /// `msam-send` resolves to an absolute path before queueing, so a relative
     /// entry means something else wrote to the outbox. Resolving it here against
     /// a guessed directory would download the wrong file and look like it worked.
-    static func isAcceptable(_ path: String) -> Bool {
-        path.hasPrefix("/") && !path.contains("\n")
+    ///
+    /// On a Windows host that is a path on a drive (`C:\Users\...`). A share
+    /// named by its server (`\\server\share`) is refused: the host's file
+    /// transfer cannot name one.
+    static func isAcceptable(_ path: String, windows: Bool = false) -> Bool {
+        guard !path.contains("\n") else { return false }
+        return windows ? RemoteFileUpload.isWindowsPath(path) : path.hasPrefix("/")
     }
 
     /// Fetch `path`, refusing an oversize file BEFORE reading a byte of it.
@@ -118,11 +145,14 @@ enum RemoteFileDownload {
         _ path: String,
         using service: SSHService
     ) async throws -> IncomingFile {
-        guard isAcceptable(path) else { throw Failure.notFound(path) }
+        guard isAcceptable(path, windows: service.isWindows) else { throw Failure.notFound(path) }
+        // A Windows host is asked for `C:/Users/...`: its file transfer takes
+        // the drive with forward slashes.
+        let target = service.isWindows ? path.replacingOccurrences(of: "\\", with: "/") : path
 
         let size: Int
         do {
-            size = try await service.fileSize(at: path)
+            size = try await service.fileSize(at: target)
         } catch {
             throw Failure.notFound(path)
         }
@@ -130,7 +160,7 @@ enum RemoteFileDownload {
         guard size <= maximumByteCount else { throw Failure.tooLarge(byteCount: size) }
 
         do {
-            let data = try await service.readFile(at: path)
+            let data = try await service.readFile(at: target)
             return IncomingFile(remotePath: path, data: data)
         } catch {
             throw Failure.downloadFailed("\(error)")

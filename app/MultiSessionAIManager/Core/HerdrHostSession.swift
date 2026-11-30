@@ -297,11 +297,6 @@ final class HerdrHostSession {
     /// Open (or reopen) the outbox watch. Safe to call repeatedly.
     func ensureWatching() async {
         guard status == .live, let service = connection.provisioningCommandRunner else { return }
-        // The watch is a Unix shell script, and nothing on a Windows host
-        // queues a file for it (setting that up is refused there). Sent to
-        // Windows it does harm: cmd.exe runs its first line as its own
-        // `mkdir` and leaves folders named "-p" and "$HOME" in the profile.
-        guard !service.isWindows else { return }
         guard watchChannel?.isOpen != true else { return }
         if let watchTask {
             await watchTask.value
@@ -337,25 +332,38 @@ final class HerdrHostSession {
         sessionGeneration: UInt64
     ) async {
         do {
-            let candidate = try await service.openPTY(
-                command: RemoteFileDownload.watchCommand(identity: watchIdentity),
-                cols: 200,
-                rows: 24,
-                onOutput: { [weak self] data in
-                    // Arrives off the main actor on a nio EventLoop, so the
-                    // accumulator lives outside `self` behind a lock and only
-                    // COMPLETE lines are handed back to the main actor.
-                    let lines = accumulator.withLockedValue { $0.consume(data) }
-                    guard !lines.isEmpty else { return }
-                    Task { @MainActor [weak self] in
-                        self?.enqueueIncoming(
-                            lines,
-                            watchGeneration: watchAttemptGeneration,
-                            sessionGeneration: sessionGeneration
-                        )
-                    }
+            let onOutput: @Sendable (Data) -> Void = { [weak self] data in
+                // Arrives off the main actor on a nio EventLoop, so the
+                // accumulator lives outside `self` behind a lock and only
+                // COMPLETE lines are handed back to the main actor.
+                let lines = accumulator.withLockedValue { $0.consume(data) }
+                guard !lines.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.enqueueIncoming(
+                        lines,
+                        watchGeneration: watchAttemptGeneration,
+                        sessionGeneration: sessionGeneration
+                    )
                 }
-            )
+            }
+            let candidate: PTYChannel
+            if service.isWindows {
+                // Never the Unix watch: it is a shell script, and cmd.exe runs
+                // its first line as its own `mkdir`, leaving folders named "-p"
+                // and "$HOME" in the profile. Windows has its own, on a channel
+                // without a terminal.
+                candidate = try await service.openExecStream(
+                    command: try RemoteFileDownload.windowsWatchCommand(identity: watchIdentity),
+                    onOutput: onOutput
+                )
+            } else {
+                candidate = try await service.openPTY(
+                    command: RemoteFileDownload.watchCommand(identity: watchIdentity),
+                    cols: 200,
+                    rows: 24,
+                    onOutput: onOutput
+                )
+            }
             guard watchGeneration == watchAttemptGeneration,
                   operationGeneration == sessionGeneration,
                   status == .live,
@@ -499,7 +507,8 @@ final class HerdrHostSession {
     }
 
     private func enqueueIncoming(_ lines: [String]) {
-        for line in lines where RemoteFileDownload.isAcceptable(line) {
+        let windows = connection.provisioningCommandRunner?.isWindows ?? false
+        for line in lines where RemoteFileDownload.isAcceptable(line, windows: windows) {
             guard !incomingPaths.contains(line) else { continue }
             incomingPaths.append(line)
         }

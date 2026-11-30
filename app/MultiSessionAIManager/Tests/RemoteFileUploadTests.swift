@@ -560,10 +560,10 @@ import UIKit
     }
 
     @Test func aWindowsHostIsNeverSentTheUnixWatchForFilesComingBack() async throws {
-        // That watch is a Unix shell script, sent as it stands. A Windows host
-        // has nothing that queues a file for it, and cmd.exe runs the script's
-        // first line, `mkdir -p "$HOME/.msam"`, as its own `mkdir`: that leaves
-        // folders named "-p" and "$HOME" in the account's profile.
+        // That watch is a Unix shell script, sent as it stands, and cmd.exe runs
+        // its first line, `mkdir -p "$HOME/.msam"`, as its own `mkdir`: that
+        // leaves folders named "-p" and "$HOME" in the account's profile.
+        // A Windows host gets a watch of its own (WindowsFileTransferTests).
         let transport = FakeSSHTransport()
         let session = try await makeLiveSession(transport: transport)
 
@@ -571,6 +571,7 @@ import UIKit
 
         let watch = RemoteFileDownload.watchCommand(identity: session.watchIdentity)
         #expect(!transport.openedPTYs.contains { $0.command == watch })
-        #expect(transport.openedPTYs.count == 1)
+        #expect(transport.openedPTYs.count == 2)
+        #expect(transport.openedPTYs.allSatisfy { !$0.command.contains("mkdir") && !$0.command.contains("$HOME") })
     }
 }

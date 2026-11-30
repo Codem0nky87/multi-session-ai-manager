@@ -17,6 +17,23 @@ jobs:
         run: |
           python -m pip install --quiet pywinpty pyte
           python -B -m unittest discover -s tests -p "test_msam_browser_space_windows.py" -v
+  windows-file-transfer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Herdr
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
+          "$env:LOCALAPPDATA\Programs\Herdr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install the file viewer as the app does, set up file transfer and send a file
+        shell: powershell
+        env:
+          MSAM_REQUIRE_HERDR: '1'
+        run: |
+          herdr --version
+          python -m pip install --quiet pywinpty
+          python -B -m unittest discover -s tests -p "test_msam_file_transfer_windows.py" -v
   app:
     runs-on: macos-15
     env:

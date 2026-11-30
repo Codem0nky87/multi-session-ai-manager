@@ -67,6 +67,9 @@ final class FakeSSHTransport: SSHTransport, @unchecked Sendable {
 
     // MARK: Opened PTYs (so tests can inspect after the fact)
     private(set) var openedPTYs: [FakePTYChannel] = []
+    /// The commands opened as a stream with no terminal. Their channels are
+    /// among `openedPTYs` too, so a test can play the host's output on them.
+    private(set) var execStreamCommands: [String] = []
     private(set) var openedDirectTCPIPTargets: [DirectTCPIPTarget] = []
     private(set) var openedDirectTCPIPChannels: [FakeDirectTCPIPChannel] = []
     var directTCPIPError: Error?
@@ -175,6 +178,14 @@ final class FakeSSHTransport: SSHTransport, @unchecked Sendable {
             throw SSHTransportError.commandFailed("no such file: \(path)")
         }
         return data.count
+    }
+
+    func openExecStream(command: String,
+                        onOutput: @escaping @Sendable (Data) -> Void,
+                        onClose: @escaping @Sendable () -> Void) async throws -> PTYChannel {
+        let channel = try await openPTY(command: command, cols: 200, rows: 24, onOutput: onOutput, onClose: onClose)
+        execStreamCommands.append(command)
+        return channel
     }
 
     func openPTY(

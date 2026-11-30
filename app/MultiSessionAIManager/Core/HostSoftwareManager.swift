@@ -80,6 +80,20 @@ struct PluginDependencyPlan: Decodable, Sendable {
     let ref: String
     let pluginID: String
     let dependencies: [Dependency]
+    /// Build tools the plugin's source would need and the host lacks. They were
+    /// not installed: the plugin builds with a script of its own, which commonly
+    /// downloads a ready-made program, so Herdr's install is tried without them
+    /// first. Nil from a host helper that predates this.
+    var deferred: [String]? = nil
+}
+
+/// What setting up file transfer on a Windows host ended with.
+struct FileTransferSetup: Decodable, Equatable, Sendable {
+    let state: String
+    let detail: String
+    /// The file viewer's own config file on the host.
+    let configPath: String
+    var isReady: Bool { state == "ready" }
 }
 
 enum HostSoftwareProvisioning {
@@ -118,11 +132,23 @@ enum HostSoftwareProvisioning {
         return agent
     }
 
-    static func preparePlugin(source: String, ref: String?, trackingRef: String? = nil, using service: SSHService) async throws -> PluginDependencyPlan {
+    /// - Parameter toolchain: also install what building the plugin's source takes.
+    ///   Asked for only after an install without it has failed.
+    static func preparePlugin(source: String, ref: String?, trackingRef: String? = nil, toolchain: Bool = false,
+                              using service: SSHService) async throws -> PluginDependencyPlan {
         try await execute(PluginDependencyPlan.self, ["prepare-plugin", source]
                           + (ref.flatMap { $0.isEmpty ? nil : $0 }.map { ["--ref", $0] } ?? [])
-                          + (trackingRef.map { ["--tracking-ref", $0] } ?? []),
+                          + (trackingRef.map { ["--tracking-ref", $0] } ?? [])
+                          + (toolchain ? ["--toolchain"] : []),
                           using: service, timeout: .seconds(3600))
+    }
+
+    /// Windows hosts: bind the file viewer's keys, install the send script and
+    /// point the viewer's `open` command at it. Unix hosts are set up with
+    /// shell commands (`HerdrPluginInstaller`, `MSAMSendInstaller`).
+    static func setUpFileTransfer(using service: SSHService) async throws -> FileTransferSetup {
+        struct Answer: Decodable { let transfer: FileTransferSetup }
+        return try await execute(Answer.self, ["file-transfer"], using: service).transfer
     }
 
     static func pluginStatus(using service: SSHService) async throws -> [PluginSetupStatus] {

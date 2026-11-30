@@ -447,5 +447,211 @@ class SoftwareTests(unittest.TestCase):
                 self.assertIn('executable', status['detail'])
 
 
+class ScriptedBuildTests(unittest.TestCase):
+    """A plugin that builds with a script of its own is not held up for a compiler."""
+
+    # The shape of a plugin written in Rust that downloads a ready-made program.
+    MANIFEST = {'id': 'viewer',
+                'build': [{'platforms': ['linux', 'macos'], 'command': ['/bin/sh', 'scripts/fetch-or-build.sh']},
+                          {'platforms': ['windows'], 'command': ['powershell', '-File', 'scripts/fetch-or-build.ps1']}],
+                'actions': [{'id': 'open', 'platforms': ['linux', 'macos'], 'command': ['bash', 'scripts/open.sh']},
+                            {'id': 'open-windows', 'platforms': ['windows'], 'command': ['powershell', '-Command', 'x']}]}
+    FILES = {'Cargo.toml': '', 'Cargo.lock': ''}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        state = patch.object(software, 'STATE', Path(temporary.name))
+        state.start()
+        self.addCleanup(state.stop)
+
+    def test_a_windows_host_is_asked_for_git_and_nothing_else(self):
+        with patch.object(software, 'SYSTEM', 'windows'):
+            self.assertEqual(software.plugin_dependencies(self.MANIFEST, self.FILES), ['git'])
+
+    def test_a_unix_host_is_asked_for_what_the_commands_name(self):
+        with patch.object(software, 'SYSTEM', 'linux'):
+            self.assertEqual(software.plugin_dependencies(self.MANIFEST, self.FILES), ['git', 'bash'])
+
+    def test_the_toolchain_is_part_of_it_once_asked_for(self):
+        with patch.object(software, 'SYSTEM', 'windows'):
+            self.assertEqual(software.plugin_dependencies(self.MANIFEST, self.FILES, toolchain=True),
+                             ['git', 'cc', 'cargo', 'rustc'])
+
+    def test_only_the_missing_part_of_the_toolchain_is_deferred(self):
+        with patch.object(software, 'SYSTEM', 'windows'), \
+             patch.object(software, 'has_tool', side_effect=lambda tool: tool == 'cc'):
+            self.assertEqual(software.deferred_toolchain(self.MANIFEST, self.FILES), ['cargo', 'rustc'])
+
+    def test_a_build_step_that_calls_the_build_tool_still_needs_it_first(self):
+        manifest = {'build': [{'command': ['cargo', 'build', '--release']}]}
+        self.assertEqual(software.build_kind(manifest), 'tool')
+        self.assertIn('cc', software.plugin_dependencies(manifest, self.FILES))
+        with patch.object(software, 'has_tool', return_value=False):
+            self.assertEqual(software.deferred_toolchain(manifest, self.FILES), [])
+
+    def test_a_plugin_that_builds_nothing_needs_no_toolchain_at_all(self):
+        manifest = {'actions': [{'id': 'open', 'command': ['./open']}]}
+        self.assertEqual(software.plugin_dependencies(manifest, self.FILES), ['git'])
+        self.assertEqual(software.plugin_dependencies(manifest, self.FILES, toolchain=True), ['git'])
+        with patch.object(software, 'has_tool', return_value=False):
+            self.assertEqual(software.deferred_toolchain(manifest, self.FILES), [])
+
+    def prepare(self, **arguments):
+        with patch.object(software, 'SYSTEM', 'windows'), \
+             patch.object(software, 'plugin_metadata', return_value=(self.MANIFEST, self.FILES, 'a' * 40)), \
+             patch.object(software, 'has_tool', side_effect=lambda tool: tool == 'git'), \
+             patch.object(software, 'package_install', side_effect=RuntimeError('no installer')) as install:
+            try:
+                return software.prepare_plugin('owner/viewer', **arguments), install
+            except RuntimeError as error:
+                return error, install
+
+    def test_preparing_installs_no_compiler_and_says_what_it_left_out(self):
+        result, install = self.prepare()
+        install.assert_not_called()
+        self.assertEqual(result['deferred'], ['cc', 'cargo', 'rustc'])
+        self.assertEqual([x['tool'] for x in result['dependencies']], ['git'])
+
+    def test_preparing_with_the_toolchain_installs_it(self):
+        result, install = self.prepare(toolchain=True)
+        install.assert_called_once_with('cc')
+        self.assertIsInstance(result, RuntimeError)
+
+    def test_the_command_line_passes_the_toolchain_request_on(self):
+        with patch.object(software, 'prepare_plugin', return_value={'ok': True}) as prepare, \
+             patch('sys.argv', ['software.py', 'prepare-plugin', 'owner/viewer', '--ref', 'main', '--toolchain']), \
+             patch('builtins.print'):
+            software.main()
+        prepare.assert_called_once_with('owner/viewer', 'main', None, True)
+
+    def test_a_windows_host_without_winget_is_told_what_to_install(self):
+        with patch.object(software, 'SYSTEM', 'windows'), patch.object(software, 'executable', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'Visual Studio C\\+\\+ build tools.*no winget'):
+                software.package_install('cc')
+
+
+class WindowsFileTransferTests(unittest.TestCase):
+    """Setting up host to iPad transfer on a Windows host, run here with Windows' rules."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name) / 'home'
+        self.herdr = self.home / 'AppData/Roaming/herdr/config.toml'
+        self.viewer = self.home / 'plugin-config/herdr-file-viewer/config.toml'
+        self.commands = []
+
+        def run(args, timeout=120, check=True):
+            self.commands.append([str(x) for x in args[1:]])
+            output = str(self.viewer.parent) + '\n' if 'config-dir' in args else ''
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        for target, value in [('SYSTEM', 'windows'), ('HOME_DIR', self.home), ('STATE', self.home / 'state'),
+                              ('run', run), ('executable', lambda name: 'herdr.exe' if name == 'herdr' else None)]:
+            patcher = patch.object(software, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        environment = patch.dict(os.environ, {'APPDATA': str(self.home / 'AppData/Roaming')})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('HERDR_CONFIG_PATH', None)
+
+    def state(self):
+        plugin = {'plugin_id': 'herdr-file-viewer', 'enabled': True, 'actions': []}
+        with patch.object(software, 'herdr_json', return_value={'plugins': [plugin]}):
+            return software.plugin_setup_status()['plugins'][0]['actions'][0]
+
+    def test_herdr_keeps_its_config_under_appdata_on_windows(self):
+        self.assertEqual(software.herdr_config_path(), self.herdr)
+        with patch.dict(os.environ, {'HERDR_CONFIG_PATH': '/elsewhere/config.toml'}):
+            self.assertEqual(software.herdr_config_path(), Path('/elsewhere/config.toml'))
+        with patch.object(software, 'SYSTEM', 'linux'), patch.dict(os.environ, {'XDG_CONFIG_HOME': ''}):
+            self.assertEqual(software.herdr_config_path(), self.home / '.config/herdr/config.toml')
+
+    def test_setup_is_offered_and_no_longer_refused(self):
+        status = self.state()
+        self.assertEqual(status['id'], 'msam-file-transfer')
+        self.assertEqual(status['state'], 'missing')
+
+    def test_setup_binds_the_windows_actions_and_points_the_viewer_at_the_script(self):
+        result = software.setup_file_transfer()['transfer']
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual(result['configPath'], str(self.viewer))
+        keys = software.read_toml(self.herdr)['keys']['command']
+        self.assertEqual([(x['key'], x['type'], x['command']) for x in keys],
+                         [('prefix+f', 'plugin_action', 'herdr-file-viewer.open-file-viewer-windows'),
+                          ('prefix+shift+f', 'plugin_action', 'herdr-file-viewer.open-file-viewer-tab-windows')])
+        script = self.home / '.local/bin/msam-send.ps1'
+        self.assertIn(b"AppendAllText", script.read_bytes())
+        self.assertEqual(software.read_toml(self.viewer)['open'],
+                         'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{}"'.format(script))
+        self.assertIn(['server', 'reload-config'], self.commands)
+        self.assertEqual(self.state()['state'], 'ready')
+
+    def test_running_it_again_changes_nothing(self):
+        software.setup_file_transfer()
+        before = self.herdr.read_bytes(), self.viewer.read_bytes()
+        self.assertEqual(software.setup_file_transfer()['transfer']['keys'], 'already')
+        self.assertEqual((self.herdr.read_bytes(), self.viewer.read_bytes()), before)
+
+    def test_what_is_already_in_the_configs_is_kept(self):
+        self.herdr.parent.mkdir(parents=True)
+        self.herdr.write_bytes(b'onboarding = false\r\n\r\n[ui]\r\nsidebar_width = 30')
+        self.viewer.parent.mkdir(parents=True)
+        self.viewer.write_text('hide_dotfiles = true\n\n[keys]\nquit = "q"\n')
+        self.assertEqual(software.setup_file_transfer()['transfer']['state'], 'ready')
+        herdr = software.read_toml(self.herdr)
+        self.assertEqual((herdr['onboarding'], herdr['ui']['sidebar_width'], len(herdr['keys']['command'])), (False, 30, 2))
+        # The file had Windows line ends and keeps them throughout.
+        self.assertNotIn(b'\n', self.herdr.read_bytes().replace(b'\r\n', b''))
+        viewer = software.read_toml(self.viewer)
+        # `open` is a key of the file itself, not of the [keys] table it ends with.
+        self.assertEqual((viewer['hide_dotfiles'], viewer['keys']), (True, {'quit': 'q'}))
+        self.assertTrue(viewer['open'].startswith('powershell.exe '))
+
+    def test_a_key_someone_bound_to_something_else_is_left_alone(self):
+        self.herdr.parent.mkdir(parents=True)
+        original = '[[keys.command]]\nkey = "prefix+f"\ntype = "shell"\ncommand = "fzf"\n'
+        self.herdr.write_text(original)
+        self.assertEqual(self.state()['state'], 'conflict')
+        with self.assertRaisesRegex(RuntimeError, 'prefix\\+f is assigned to another command'):
+            software.setup_file_transfer()
+        self.assertEqual(self.herdr.read_text(), original)
+        self.assertFalse(self.viewer.exists())
+
+    def test_an_open_command_someone_chose_is_left_alone(self):
+        self.viewer.parent.mkdir(parents=True)
+        self.viewer.write_text('open = "notepad.exe"\n')
+        with self.assertRaisesRegex(RuntimeError, 'already has an open command'):
+            software.setup_file_transfer()
+        self.assertEqual(self.viewer.read_text(), 'open = "notepad.exe"\n')
+        self.assertEqual(self.state()['state'], 'conflict')
+
+    def test_a_config_herdr_could_not_read_afterwards_is_not_written(self):
+        self.herdr.parent.mkdir(parents=True)
+        original = 'keys = { command = [] }\n'  # an inline table cannot be added to
+        self.herdr.write_text(original)
+        with self.assertRaises(Exception):
+            software.setup_file_transfer()
+        self.assertEqual(self.herdr.read_text(), original)
+
+    def test_a_disabled_viewer_is_not_set_up(self):
+        plugin = {'plugin_id': 'herdr-file-viewer', 'enabled': False, 'actions': []}
+        with patch.object(software, 'herdr_json', return_value={'plugins': [plugin]}):
+            self.assertEqual(software.plugin_setup_status()['plugins'][0]['actions'][0]['state'], 'disabled')
+
+    def test_a_unix_host_is_not_set_up_this_way(self):
+        with patch.object(software, 'SYSTEM', 'linux'):
+            with self.assertRaisesRegex(RuntimeError, 'Windows'):
+                software.setup_file_transfer()
+            self.assertEqual(software.send_command(), 'msam-send')
+            self.assertEqual(software.file_viewer_bindings()[0]['command'], 'herdr-file-viewer.open-file-viewer')
+
+    def test_the_send_script_is_plain_ascii(self):
+        # Windows PowerShell reads a script without a byte order mark in the system code page.
+        software.WINDOWS_SEND_SCRIPT.encode('ascii')
+
+
 if __name__ == '__main__':
     unittest.main()
