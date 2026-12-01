@@ -648,11 +648,3 @@ struct HerdrPluginManagerSheet: View {
         .tint(Theme.accent)
     }
 }
-
-
-/// `sheet(item:)` needs Identifiable; the session is a reference type driving
-/// the sheet's content, so it is boxed rather than made Identifiable itself.
-private struct InteractiveCommandBox: Identifiable {
-    let session: InteractiveCommandSession
-    var id: String { session.command }
-}

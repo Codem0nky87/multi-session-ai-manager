@@ -59,3 +59,10 @@ struct InteractiveCommandSheet: View {
         .background(HerdrTheme.panel)
     }
 }
+
+/// `sheet(item:)` needs Identifiable; the session is a reference type driving
+/// the sheet's content, so it is boxed rather than made Identifiable itself.
+struct InteractiveCommandBox: Identifiable {
+    let session: InteractiveCommandSession
+    var id: String { session.command }
+}

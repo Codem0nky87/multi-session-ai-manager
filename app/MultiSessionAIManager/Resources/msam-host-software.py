@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -750,6 +751,54 @@ def setup_file_transfer():
                              keys='bound' if stanzas else 'already', configPath=str(viewer))}
 
 
+# The one command the metrics collector runs as root on a Mac: its CPU's power
+# comes from `powermetrics`, which is for root. The arguments are part of the
+# sudo rule, so they must stay what `MAC_POWERMETRICS` in msam-metrics.py says.
+POWERMETRICS = ['/usr/bin/powermetrics', '-n', '1', '-i', '100', '--samplers', 'cpu_power']
+POWER_RULE_FILE = '/etc/sudoers.d/msam-powermetrics'
+
+
+def power_rule(user, uid):
+    # sudo also takes "#501" for an account, which needs no quoting whatever the name.
+    who = user if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', user or '') else '#{}'.format(uid)
+    return '{} ALL=(root) NOPASSWD: {}'.format(who, ' '.join(POWERMETRICS))
+
+
+def power_grant_command(user, uid):
+    """A command for a terminal on this Mac: asks for an administrator's
+    password, then lets `user` run the one power-reading command as root.
+
+    The rule is checked before it is put in place: a file sudo cannot parse
+    would stop sudo from working at all."""
+    lines = ['# AI Manager: lets its host service read the CPU power figure.',
+             '# Only this exact command. Delete this file to undo.',
+             power_rule(user, uid)]
+    script = '; '.join([
+        'set -e',
+        'rule=$(/usr/bin/mktemp /tmp/msam-sudoers.XXXXXX)',
+        'trap \'/bin/rm -f "$rule"\' EXIT',
+        'printf "%s\\n" {} > "$rule"'.format(' '.join(shlex.quote(line) for line in lines)),
+        '/usr/sbin/visudo -cf "$rule" > /dev/null',
+        '/usr/bin/install -o 0 -g 0 -m 0440 "$rule" ' + POWER_RULE_FILE,
+        'echo "CPU power reading is allowed now. You can close this."',
+    ])
+    return 'sudo /bin/sh -c ' + shlex.quote(script)
+
+
+def power_access():
+    """Whether this host's CPU power can be read, and what would allow it.
+
+    Nothing can give itself root: the rule needs an administrator's password
+    once. So for `missing` the app runs `command` in a terminal, where the
+    password is typed at sudo's own prompt."""
+    if SYSTEM != 'macos' or not Path(POWERMETRICS[0]).exists() or not executable('sudo'):
+        return {'power': {'state': 'unsupported', 'command': None}}
+    if run(['sudo', '-n'] + POWERMETRICS, timeout=20, check=False).returncode == 0:
+        return {'power': {'state': 'ready', 'command': None}}
+    import getpass
+    return {'power': {'state': 'missing', 'command': power_grant_command(getpass.getuser(), os.getuid())}}
+
+
 def plugin_setup_status():
     plugins = herdr_json(['plugin', 'list', '--json']).get('plugins', [])
     config = read_toml(herdr_config_path())
@@ -801,7 +850,8 @@ def plugin_setup_status():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('operation', choices=['agents', 'install-agent', 'prepare-plugin', 'plugin-status',
-                                              'plugin-updates', 'herdr-release', 'file-transfer'])
+                                              'plugin-updates', 'herdr-release', 'file-transfer',
+                                              'power-access'])
     parser.add_argument('target', nargs='?')
     parser.add_argument('--ref')
     parser.add_argument('--tracking-ref')
@@ -822,6 +872,8 @@ def main():
             result = herdr_release()
         elif args.operation == 'file-transfer':
             result = setup_file_transfer()
+        elif args.operation == 'power-access':
+            result = power_access()
         else:
             result = plugin_setup_status()
         print('MSAM_SOFTWARE=' + json.dumps(result), flush=True)

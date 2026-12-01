@@ -162,7 +162,8 @@ struct RootView: View {
                 // settings) is on the bar under it.
                 if !isCompact, let tab = selectedTab {
                     HostMetricsBarView(metricsModel: tabs.session(for: tab).metrics, hostID: tab.hostID,
-                                       volumeUsage: tabs.session(for: tab).volumeUsage)
+                                       volumeUsage: tabs.session(for: tab).volumeUsage,
+                                       powerAccess: tabs.session(for: tab).powerAccess)
                         .background(HerdrTheme.panel, ignoresSafeAreaEdges: [])
                     ProviderPulseBarView(pulse: tabs.session(for: tab).metrics.pulse) { provider in
                         selectedProviderForDetail = provider

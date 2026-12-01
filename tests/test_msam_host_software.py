@@ -653,5 +653,74 @@ class WindowsFileTransferTests(unittest.TestCase):
         software.WINDOWS_SEND_SCRIPT.encode('ascii')
 
 
+class PowerAccessTests(unittest.TestCase):
+    """A Mac gives its CPU's power only to root. The app can have an administrator
+    allow that one command; nothing can add the rule without their password."""
+
+    def access(self, system='macos', sudo_exit=1):
+        ran = []
+
+        def run(args, timeout=120, check=True):
+            ran.append(args)
+            return subprocess.CompletedProcess(args, sudo_exit, '')
+
+        with patch.object(software, 'SYSTEM', system), patch.object(software, 'run', side_effect=run), \
+                patch.object(software, 'executable', return_value='/usr/bin/sudo'), \
+                patch.object(software.Path, 'exists', return_value=True), \
+                patch('getpass.getuser', return_value='casey'), patch.object(software.os, 'getuid', return_value=501):
+            return software.power_access()['power'], ran
+
+    def test_other_systems_have_nothing_to_allow(self):
+        for system in ('linux', 'windows'):
+            access, ran = self.access(system=system)
+            self.assertEqual(access, {'state': 'unsupported', 'command': None})
+            self.assertEqual(ran, [], 'sudo is not asked there')
+
+    def test_a_mac_whose_sudo_already_allows_it_is_ready(self):
+        access, ran = self.access(sudo_exit=0)
+        self.assertEqual(access, {'state': 'ready', 'command': None})
+        self.assertEqual(ran, [['sudo', '-n', '/usr/bin/powermetrics', '-n', '1', '-i', '100',
+                                '--samplers', 'cpu_power']])
+
+    def test_a_mac_whose_sudo_refuses_gets_a_command_for_the_terminal(self):
+        access, _ = self.access()
+        self.assertEqual(access['state'], 'missing')
+        words = __import__('shlex').split(access['command'])
+        self.assertEqual(words[:3], ['sudo', '/bin/sh', '-c'], 'no password travels in the command: sudo asks')
+        self.assertEqual(len(words), 4)
+        script = words[3]
+        subprocess.run(['sh', '-n', '-c', script], check=True)
+        self.assertIn("'casey ALL=(root) NOPASSWD: /usr/bin/powermetrics -n 1 -i 100 --samplers cpu_power'", script)
+        self.assertNotIn('NOPASSWD: ALL', script)
+        self.assertLess(script.index('visudo -cf'), script.index('/usr/bin/install'),
+                        'a rule sudo cannot parse must never be put in place')
+        self.assertIn(' /etc/sudoers.d/msam-powermetrics', script)
+
+    def test_the_file_the_command_writes_is_the_comment_and_the_one_rule(self):
+        access, _ = self.access()
+        script = __import__('shlex').split(access['command'])[3]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'rule'
+            line = next(part for part in script.split('; ') if part.startswith('printf'))
+            subprocess.run(['sh', '-c', 'rule={}; {}'.format(target, line)], check=True)
+            written = target.read_text().splitlines()
+        self.assertEqual(len(written), 3)
+        self.assertTrue(written[0].startswith('# ') and written[1].startswith('# '))
+        self.assertEqual(written[2], 'casey ALL=(root) NOPASSWD: /usr/bin/powermetrics -n 1 -i 100 --samplers cpu_power')
+
+    def test_an_account_name_sudo_would_misread_is_given_by_number(self):
+        self.assertEqual(software.power_rule('casey.o brien', 502).split(' ', 1)[0], '#502')
+        self.assertEqual(software.power_rule('', 503).split(' ', 1)[0], '#503')
+        self.assertEqual(software.power_rule('build_agent-2', 504).split(' ', 1)[0], 'build_agent-2')
+
+    def test_the_rule_allows_exactly_what_the_metrics_collector_runs(self):
+        source = SOURCE.with_name('msam-metrics.py')
+        metrics_spec = importlib.util.spec_from_file_location('metrics_for_power', source)
+        metrics = importlib.util.module_from_spec(metrics_spec)
+        metrics_spec.loader.exec_module(metrics)
+        self.assertEqual(Path(software.POWERMETRICS[0]).name, metrics.MAC_POWERMETRICS[0])
+        self.assertEqual(software.POWERMETRICS[1:], metrics.MAC_POWERMETRICS[1:])
+
+
 if __name__ == '__main__':
     unittest.main()

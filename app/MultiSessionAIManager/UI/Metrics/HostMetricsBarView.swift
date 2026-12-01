@@ -8,6 +8,9 @@ struct HostMetricsBarView: View {
     /// The host's largest-files lists, shown when a volume is expanded in the
     /// storage detail. Nil leaves the volumes as plain rows.
     var volumeUsage: VolumeUsageModel? = nil
+    /// Whether the host's CPU power needs an administrator's approval. Nil
+    /// leaves the power detail without the offer to give it.
+    var powerAccess: PowerAccessModel? = nil
 
     @Environment(\.portForwardingManager) private var portForwarding
     @State private var showingCPUDetail = false
@@ -158,7 +161,8 @@ struct HostMetricsBarView: View {
             .disabled(!metricsModel.power.hasPower)
             .accessibilityIdentifier("metrics.power")
             .popover(isPresented: $showingPowerDetail, arrowEdge: .top) {
-                PowerMetricsDetailView(metrics: metricsModel.power, history: metricsModel.powerHistory)
+                PowerMetricsDetailView(metrics: metricsModel.power, history: metricsModel.powerHistory,
+                                       access: powerAccess)
                     .presentationCompactAdaptation(.popover)
             }
 

@@ -96,6 +96,23 @@ struct FileTransferSetup: Decodable, Equatable, Sendable {
     var isReady: Bool { state == "ready" }
 }
 
+/// Whether a host's CPU power can be read, and what would allow it.
+///
+/// A Mac gives that figure only to root. An administrator can allow the one
+/// command that reads it; nothing can do so without their password.
+struct PowerAccess: Decodable, Equatable, Sendable {
+    /// `ready`, `missing`, or `unsupported` where there is nothing to allow.
+    let state: String
+    /// For `missing`: a command for a terminal on the host. It asks for an
+    /// administrator's password at sudo's own prompt, then adds the rule.
+    let command: String?
+
+    var approvalCommand: String? {
+        guard state == "missing", let command, !command.isEmpty else { return nil }
+        return command
+    }
+}
+
 enum HostSoftwareProvisioning {
     typealias Failure = HostHelperScript.Failure
 
@@ -149,6 +166,11 @@ enum HostSoftwareProvisioning {
     static func setUpFileTransfer(using service: SSHService) async throws -> FileTransferSetup {
         struct Answer: Decodable { let transfer: FileTransferSetup }
         return try await execute(Answer.self, ["file-transfer"], using: service).transfer
+    }
+
+    static func powerAccess(using service: SSHService) async throws -> PowerAccess {
+        struct Answer: Decodable { let power: PowerAccess }
+        return try await execute(Answer.self, ["power-access"], using: service, timeout: .seconds(60)).power
     }
 
     static func pluginStatus(using service: SSHService) async throws -> [PluginSetupStatus] {

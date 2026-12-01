@@ -15,7 +15,7 @@ import platform
 from pathlib import Path
 from datetime import datetime, timezone
 
-METRICS_VERSION = "2.6.0"
+METRICS_VERSION = "2.6.1"
 
 _mac_network_previous = None
 _mac_cpu_previous = None
@@ -1415,6 +1415,23 @@ def get_gpu_power(sys_root='/sys'):
     return None
 
 
+# The app can have an administrator allow exactly this command for `sudo` (see
+# `power_access` in msam-host-software.py, which names the same arguments), so a
+# change here needs one there and a new approval on every host.
+MAC_POWERMETRICS = ['powermetrics', '-n', '1', '-i', '100', '--samplers', 'cpu_power']
+
+
+def sudo_rules_stamp():
+    """Changes when a rule for `sudo` is added or removed."""
+    stamps = []
+    for path in ('/etc/sudoers', '/etc/sudoers.d'):
+        try:
+            stamps.append(os.stat(path).st_mtime_ns)
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
 def parse_macos_powermetrics(text):
     """Parses powermetrics cpu_power sampler text output into Watts."""
     res = {'cpuWatts': None, 'gpuWatts': None, 'combinedWatts': None}
@@ -1441,10 +1458,8 @@ def read_macos_powermetrics():
     the answer on every Mac whose owner has not let this account use `sudo`
     without a password."""
     try:
-        out = subprocess.check_output(
-            ['sudo', '-n', 'powermetrics', '-n', '1', '-i', '100', '--samplers', 'cpu_power'],
-            stderr=subprocess.DEVNULL, timeout=5
-        ).decode('utf-8', 'replace')
+        out = subprocess.check_output(['sudo', '-n'] + MAC_POWERMETRICS,
+                                      stderr=subprocess.DEVNULL, timeout=5).decode('utf-8', 'replace')
     except subprocess.TimeoutExpired:
         return parse_macos_powermetrics('')
     except (subprocess.SubprocessError, OSError):
@@ -1647,9 +1662,9 @@ class MacPowerReader:
 
     The whole machine's draw and the GPU's need no rights. The CPU's comes from
     `powermetrics`, so the service has it only where it may use `sudo` without a
-    password. A `sudo` that refuses is asked again only every ten minutes: each
-    refusal is a line in the system log, and until 2.6.0 there was one for every
-    sample."""
+    password. A `sudo` that refuses is asked again only every ten minutes, or as
+    soon as its rules change (the app can add one): each refusal is a line in
+    the system log, and until 2.6.0 there was one for every sample."""
 
     RETRY_SECONDS = 600.0
     # A GPU counter read longer ago than this is no base for the next figure.
@@ -1662,6 +1677,7 @@ class MacPowerReader:
         self.gpu_energy = gpu_energy if gpu_energy is not None else MacGPUEnergy()
         self._gpu_previous = None  # (joules, time)
         self._refused_at = None
+        self._refused_rules = None
 
     def read(self):
         split = self._powermetrics() or {}
@@ -1676,13 +1692,15 @@ class MacPowerReader:
 
     def _powermetrics(self):
         now = self.clock()
-        if self._refused_at is not None and now - self._refused_at < self.RETRY_SECONDS:
+        if (self._refused_at is not None and now - self._refused_at < self.RETRY_SECONDS
+                and sudo_rules_stamp() == self._refused_rules):
             return None
         reading = read_macos_powermetrics()
-        self._refused_at = now if reading is None else None
-        if reading is None or all(value is None for value in reading.values()):
+        if reading is None:
+            self._refused_at, self._refused_rules = now, sudo_rules_stamp()
             return None
-        return reading
+        self._refused_at = None
+        return None if all(value is None for value in reading.values()) else reading
 
     def _gpu_watts(self):
         joules, now = self.gpu_energy.value(), self.clock()

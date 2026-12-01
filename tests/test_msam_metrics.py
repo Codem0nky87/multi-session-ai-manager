@@ -1825,7 +1825,8 @@ class MacPowerTests(unittest.TestCase):
 
     def test_a_refusing_sudo_is_asked_again_only_after_ten_minutes(self):
         reader = self.reader()
-        with patch.object(m, 'read_macos_powermetrics', return_value=None) as powermetrics:
+        with patch.object(m, 'sudo_rules_stamp', return_value=(1, 1)), \
+                patch.object(m, 'read_macos_powermetrics', return_value=None) as powermetrics:
             for moment in (0.0, 2.0, 300.0, 599.0):
                 self.now[0] = moment
                 reader.read()
@@ -1833,6 +1834,33 @@ class MacPowerTests(unittest.TestCase):
             self.now[0] = 601.0
             reader.read()
             self.assertEqual(powermetrics.call_count, 2)
+
+    def test_a_refusing_sudo_is_asked_at_once_when_its_rules_change(self):
+        reader = self.reader()
+        stamp = [(1, 1)]
+        answer = {'cpuWatts': 2.2, 'gpuWatts': 0.0, 'combinedWatts': 2.2}
+        with patch.object(m, 'sudo_rules_stamp', side_effect=lambda: stamp[0]), \
+                patch.object(m, 'read_macos_powermetrics', side_effect=[None, answer]) as powermetrics:
+            reader.read()
+            self.now[0] = 2.0
+            reader.read()
+            self.assertEqual(powermetrics.call_count, 1, 'nothing changed: not asked')
+            stamp[0] = (1, 2)
+            self.now[0] = 4.0
+            reading = reader.read()
+        self.assertEqual((reading['cpuWatts'], reading['split']), (2.2, 'powermetrics'))
+
+    def test_the_stamp_of_sudo_rules_moves_when_a_rule_file_is_added(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real_stat = os.stat
+            paths = {'/etc/sudoers': os.path.join(folder, 'sudoers'), '/etc/sudoers.d': folder}
+            with patch.object(m.os, 'stat', side_effect=lambda path: real_stat(paths.get(path, path))):
+                before = m.sudo_rules_stamp()
+                time.sleep(0.02)
+                Path(folder, 'msam-powermetrics').write_text('rule')
+                after = m.sudo_rules_stamp()
+        self.assertEqual(before[0], None, 'a file that is not there has no stamp')
+        self.assertNotEqual(before, after)
 
     def test_a_slow_powermetrics_is_asked_again_at_the_next_reading(self):
         reader = self.reader()

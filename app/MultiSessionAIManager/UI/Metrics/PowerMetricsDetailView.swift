@@ -3,7 +3,11 @@ import SwiftUI
 struct PowerMetricsDetailView: View {
     var metrics: PowerMetrics
     var history: [Double] = []
+    /// Whether the host would report its CPU's draw after an administrator's
+    /// approval. Nil leaves the detail without the offer.
+    var access: PowerAccessModel? = nil
     @State private var showingPsuInfo = false
+    @State private var approval: InteractiveCommandSession?
     private let accent = Color.yellow
 
     static var psuInfoTitle: String { PowerMetricsPsuInfoView.title }
@@ -32,6 +36,12 @@ struct PowerMetricsDetailView: View {
             return nil
         }
         return max(0, total - (metrics.cpuWatts ?? 0) - (metrics.gpuWatts ?? 0))
+    }
+
+    /// The command that asks an administrator to allow the CPU's power reading:
+    /// only while the host reports none and says an approval would change that.
+    var approvalCommand: String? {
+        metrics.cpuWatts == nil ? access?.approvalCommand : nil
     }
 
     private var subtitleText: String {
@@ -71,6 +81,25 @@ struct PowerMetricsDetailView: View {
                 Text("Power telemetry unavailable from this host service.")
                     .font(HerdrTheme.mono(.caption2))
                     .foregroundStyle(HerdrTheme.subtext)
+            }
+
+            if let access, let command = approvalCommand {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("CPU draw needs an administrator's approval on this Mac. You enter the Mac's password once, and it allows only this reading.")
+                        .font(HerdrTheme.mono(.caption2))
+                        .foregroundStyle(HerdrTheme.subtext)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        approval = InteractiveCommandSession(connection: access.connection, command: command)
+                    } label: {
+                        Label("Allow CPU power reading", systemImage: "lock.open")
+                            .font(HerdrTheme.mono(.caption, weight: .semibold))
+                            .foregroundStyle(accent)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("metrics.power.allow")
+                }
             }
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 12) {
@@ -140,6 +169,22 @@ struct PowerMetricsDetailView: View {
         }
         .padding(20)
         .metricsPopoverBody(width: MetricsPopoverMetrics.detailWidth)
+        // Asked only where it could matter: a host that reports its CPU's draw
+        // has nothing to approve.
+        .task {
+            if metrics.cpuWatts == nil { await access?.refresh() }
+        }
+        .sheet(item: Binding(
+            get: { approval.map { InteractiveCommandBox(session: $0) } },
+            set: { if $0 == nil { approval = nil } }
+        ), onDismiss: {
+            // Closed by Done or by a swipe: either way the host may allow it now.
+            Task { await access?.refresh() }
+        }) { box in
+            InteractiveCommandSheet(session: box.session, title: "Allow CPU power reading") {
+                approval = nil
+            }
+        }
     }
 }
 

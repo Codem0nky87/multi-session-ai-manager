@@ -134,6 +134,9 @@ final class HerdrHostSession {
     /// Largest-files lists for this host's volumes, fetched when a volume is
     /// expanded in the storage detail.
     let volumeUsage: VolumeUsageModel
+    /// Whether this host's CPU power needs an administrator's approval, asked
+    /// when the power detail opens.
+    let powerAccess: PowerAccessModel
     
     /// Paths queued on the host and not yet handled. Read by the UI.
     private(set) var incomingPaths: [String] = []
@@ -156,6 +159,7 @@ final class HerdrHostSession {
     ) {
         self.connection = connection
         self.volumeUsage = VolumeUsageModel(connection: connection)
+        self.powerAccess = PowerAccessModel(connection: connection)
         self.sessionName = sessionName
         self.watchIdentity = watchIdentity
         self.terminal = terminal
