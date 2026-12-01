@@ -15,7 +15,7 @@ import platform
 from pathlib import Path
 from datetime import datetime, timezone
 
-METRICS_VERSION = "2.5.0"
+METRICS_VERSION = "2.6.0"
 
 _mac_network_previous = None
 _mac_cpu_previous = None
@@ -1435,15 +1435,273 @@ def read_macos_powermetrics():
 
     Slow to start (about 0.3 s, 1.5 s for a throttled Background job), so
     PowerSampler reads it through a BackgroundProbe rather than on the sampling
-    path; the timeout only has to catch a hung helper."""
+    path; the timeout only has to catch a hung helper.
+
+    None when it could not be run at all. `powermetrics` is for root, so that is
+    the answer on every Mac whose owner has not let this account use `sudo`
+    without a password."""
     try:
         out = subprocess.check_output(
             ['sudo', '-n', 'powermetrics', '-n', '1', '-i', '100', '--samplers', 'cpu_power'],
             stderr=subprocess.DEVNULL, timeout=5
         ).decode('utf-8', 'replace')
-        return parse_macos_powermetrics(out)
+    except subprocess.TimeoutExpired:
+        return parse_macos_powermetrics('')
     except (subprocess.SubprocessError, OSError):
-        return {'cpuWatts': None, 'gpuWatts': None, 'combinedWatts': None}
+        return None
+    return parse_macos_powermetrics(out)
+
+
+class MacSensor:
+    """A figure read straight from one of macOS's own libraries, with no helper
+    program and no rights. What it opens is opened once and kept. A Mac that
+    does not have it is asked three times and then left alone."""
+
+    ATTEMPTS = 3
+
+    def __init__(self):
+        self._read = None
+        self._failures = 0
+
+    def value(self):
+        if self._failures >= self.ATTEMPTS:
+            return None
+        try:
+            if self._read is None:
+                self._read = self._open()
+            value = self._read()
+        except Exception:
+            self._read = None
+            self._failures += 1
+            return None
+        self._failures = 0
+        return value
+
+    def _open(self):
+        """Returns the function that reads the figure."""
+        raise NotImplementedError
+
+
+class MacSystemPower(MacSensor):
+    """The whole machine's draw in Watts: the `PSTR` sensor of the Mac's system
+    management controller, which any user may read.
+
+    On an M6 Mac mini it follows a change in load within two seconds. `ioreg`
+    shows a similar figure in the battery's `PowerTelemetryData`, also on a
+    desktop, but that one is refreshed only about twice a minute."""
+
+    def _open(self):
+        import ctypes
+        import struct
+        iokit = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/IOKit.framework/IOKit')
+        system = ctypes.cdll.LoadLibrary('/usr/lib/libSystem.B.dylib')
+
+        class Version(ctypes.Structure):
+            _fields_ = [('major', ctypes.c_ubyte), ('minor', ctypes.c_ubyte), ('build', ctypes.c_ubyte),
+                        ('reserved', ctypes.c_ubyte), ('release', ctypes.c_uint16)]
+
+        class Limits(ctypes.Structure):
+            _fields_ = [('version', ctypes.c_uint16), ('length', ctypes.c_uint16), ('cpu', ctypes.c_uint32),
+                        ('gpu', ctypes.c_uint32), ('memory', ctypes.c_uint32)]
+
+        class Info(ctypes.Structure):
+            _fields_ = [('size', ctypes.c_uint32), ('type', ctypes.c_uint32), ('attributes', ctypes.c_ubyte)]
+
+        # The controller's one message, the same 80 bytes there and back.
+        class Message(ctypes.Structure):
+            _fields_ = [('key', ctypes.c_uint32), ('version', Version), ('limits', Limits), ('info', Info),
+                        ('result', ctypes.c_ubyte), ('status', ctypes.c_ubyte), ('command', ctypes.c_ubyte),
+                        ('index', ctypes.c_uint32), ('bytes', ctypes.c_ubyte * 32)]
+
+        if ctypes.sizeof(Message) != 80:
+            raise OSError('unexpected message layout')
+        port = ctypes.c_uint
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceGetMatchingServices.argtypes = [port, ctypes.c_void_p, ctypes.POINTER(port)]
+        iokit.IOIteratorNext.restype = port
+        iokit.IOIteratorNext.argtypes = [port]
+        iokit.IOObjectRelease.argtypes = [port]
+        iokit.IOServiceOpen.argtypes = [port, port, ctypes.c_uint32, ctypes.POINTER(port)]
+        iokit.IOConnectCallStructMethod.argtypes = [port, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t,
+                                                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+
+        services = port()
+        if iokit.IOServiceGetMatchingServices(0, iokit.IOServiceMatching(b'AppleSMC'), ctypes.byref(services)):
+            raise OSError('no system management controller')
+        task = port.in_dll(system, 'mach_task_self_').value
+        connection, opened = port(), False
+        while True:
+            service = iokit.IOIteratorNext(services.value)
+            if not service:
+                break
+            opened = opened or iokit.IOServiceOpen(service, task, 0, ctypes.byref(connection)) == 0
+            iokit.IOObjectRelease(service)
+        iokit.IOObjectRelease(services.value)
+        if not opened:
+            raise OSError('the system management controller cannot be opened')
+
+        read_key, describe_key = 5, 9
+        key = struct.unpack('>I', b'PSTR')[0]
+
+        def ask(command, size=0):
+            message, answer, length = Message(), Message(), ctypes.c_size_t(80)
+            message.key, message.command, message.info.size = key, command, size
+            if iokit.IOConnectCallStructMethod(connection.value, 2, ctypes.byref(message), 80,
+                                               ctypes.byref(answer), ctypes.byref(length)) or answer.result:
+                raise OSError('the controller refused')
+            return answer
+
+        described = ask(describe_key).info
+        if described.type != struct.unpack('>I', b'flt ')[0] or described.size != 4:
+            raise OSError('unexpected sensor type')
+
+        def read():
+            watts = struct.unpack('<f', bytes(ask(read_key, 4).bytes[:4]))[0]
+            # Nonsense now and then is not a reason to give the sensor up.
+            return round(watts, 2) if 0 < watts < 2000 else None
+
+        return read
+
+
+class MacGPUEnergy(MacSensor):
+    """The GPU's energy counter on a Mac with Apple silicon, in joules.
+
+    `powermetrics` reads such counters too, but only for root. The IOReport
+    library hands the GPU's to any user. The CPU's it does not, as measured on
+    macOS 27: an M3 refreshes it for an ordinary user only every five seconds and
+    an M6 has none, so the CPU's draw is left to `powermetrics`."""
+
+    def _open(self):
+        import ctypes
+        cf = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+        report = ctypes.cdll.LoadLibrary('/usr/lib/libIOReport.dylib')
+        ref, utf8 = ctypes.c_void_p, 0x08000100
+
+        cf.CFStringCreateWithCString.restype = ref
+        cf.CFStringCreateWithCString.argtypes = [ref, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [ref, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFDictionaryCreateMutableCopy.restype = ref
+        cf.CFDictionaryCreateMutableCopy.argtypes = [ref, ctypes.c_long, ref]
+        cf.CFDictionaryGetValue.restype = ref
+        cf.CFDictionaryGetValue.argtypes = [ref, ref]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ref]
+        cf.CFArrayGetValueAtIndex.restype = ref
+        cf.CFArrayGetValueAtIndex.argtypes = [ref, ctypes.c_long]
+        cf.CFRelease.restype = None
+        cf.CFRelease.argtypes = [ref]
+
+        report.IOReportCopyChannelsInGroup.restype = ref
+        report.IOReportCopyChannelsInGroup.argtypes = [ref, ref, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64]
+        report.IOReportCreateSubscription.restype = ref
+        report.IOReportCreateSubscription.argtypes = [ref, ref, ctypes.POINTER(ref), ctypes.c_uint64, ref]
+        report.IOReportCreateSamples.restype = ref
+        report.IOReportCreateSamples.argtypes = [ref, ref, ref]
+        report.IOReportChannelGetChannelName.restype = ref
+        report.IOReportChannelGetChannelName.argtypes = [ref]
+        report.IOReportChannelGetUnitLabel.restype = ref
+        report.IOReportChannelGetUnitLabel.argtypes = [ref]
+        report.IOReportSimpleGetIntegerValue.restype = ctypes.c_int64
+        report.IOReportSimpleGetIntegerValue.argtypes = [ref, ctypes.c_int32]
+
+        def text(string):
+            buffer = ctypes.create_string_buffer(128)
+            if not string or not cf.CFStringGetCString(string, buffer, len(buffer), utf8):
+                return ''
+            return buffer.value.decode('utf-8', 'replace')
+
+        key = cf.CFStringCreateWithCString(None, b'IOReportChannels', utf8)
+        group = cf.CFStringCreateWithCString(None, b'Energy Model', utf8)
+        channels = report.IOReportCopyChannelsInGroup(group, None, 0, 0, 0)
+        if not key or not channels:
+            raise OSError('this Mac lists no energy counters')
+        wanted = cf.CFDictionaryCreateMutableCopy(None, 0, channels)
+        subscribed = ref()
+        subscription = report.IOReportCreateSubscription(None, wanted, ctypes.byref(subscribed), 0, None)
+        if not subscription or not subscribed.value:
+            raise OSError('the energy counters cannot be read')
+        scales = {'mJ': 1e-3, 'uJ': 1e-6, 'nJ': 1e-9}
+
+        def read():
+            sample = report.IOReportCreateSamples(subscription, subscribed, None)
+            if not sample:
+                raise OSError('no sample')
+            try:
+                items = cf.CFDictionaryGetValue(sample, key)
+                for index in range(cf.CFArrayGetCount(items) if items else 0):
+                    item = cf.CFArrayGetValueAtIndex(items, index)
+                    if text(report.IOReportChannelGetChannelName(item)) == 'GPU Energy':
+                        scale = scales[text(report.IOReportChannelGetUnitLabel(item)).strip()]
+                        return report.IOReportSimpleGetIntegerValue(item, 0) * scale
+                raise OSError('no GPU counter')
+            finally:
+                cf.CFRelease(sample)
+
+        return read
+
+
+class MacPowerReader:
+    """A Mac's power draw, each figure from the first source that has it.
+
+    The whole machine's draw and the GPU's need no rights. The CPU's comes from
+    `powermetrics`, so the service has it only where it may use `sudo` without a
+    password. A `sudo` that refuses is asked again only every ten minutes: each
+    refusal is a line in the system log, and until 2.6.0 there was one for every
+    sample."""
+
+    RETRY_SECONDS = 600.0
+    # A GPU counter read longer ago than this is no base for the next figure.
+    STALE_SECONDS = 30.0
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep, system_power=None, gpu_energy=None):
+        self.clock = clock
+        self.sleep = sleep
+        self.system_power = system_power if system_power is not None else MacSystemPower()
+        self.gpu_energy = gpu_energy if gpu_energy is not None else MacGPUEnergy()
+        self._gpu_previous = None  # (joules, time)
+        self._refused_at = None
+
+    def read(self):
+        split = self._powermetrics() or {}
+        cpu, gpu = split.get('cpuWatts'), split.get('gpuWatts')
+        source = 'powermetrics' if split else None
+        if gpu is None:
+            gpu = self._gpu_watts()
+            if gpu is not None and source is None:
+                source = 'ioreport'
+        return {'systemWatts': self.system_power.value(), 'cpuWatts': cpu, 'gpuWatts': gpu,
+                'combinedWatts': split.get('combinedWatts'), 'split': source}
+
+    def _powermetrics(self):
+        now = self.clock()
+        if self._refused_at is not None and now - self._refused_at < self.RETRY_SECONDS:
+            return None
+        reading = read_macos_powermetrics()
+        self._refused_at = now if reading is None else None
+        if reading is None or all(value is None for value in reading.values()):
+            return None
+        return reading
+
+    def _gpu_watts(self):
+        joules, now = self.gpu_energy.value(), self.clock()
+        if joules is None:
+            return None
+        if self._gpu_previous is None or now - self._gpu_previous[1] > self.STALE_SECONDS:
+            # Nothing to compare with yet. Measure a quarter of a second, so
+            # that a caller who asks only once has a figure too.
+            self._gpu_previous = (joules, now)
+            self.sleep(0.25)
+            joules, now = self.gpu_energy.value(), self.clock()
+            if joules is None:
+                return None
+        before, since = self._gpu_previous
+        self._gpu_previous = (joules, now)
+        # A counter that went backwards was reset: no figure for this reading.
+        if now <= since or joules < before:
+            return None
+        return round((joules - before) / (now - since), 2)
 
 
 STANDARD_PSU_TIERS = [150, 250, 350, 450, 500, 550, 600, 650, 700, 750, 850, 1000, 1200, 1300, 1500, 1600, 2000]
@@ -1946,7 +2204,7 @@ def get_gpu_tdp(sys_root="/sys", gpu_name=None, model_name=None, db=None) -> flo
 
 
 class PowerSampler:
-    """Multi-platform power telemetry sampler for Linux (RAPL/NVML/battery) and macOS (powermetrics)."""
+    """Multi-platform power telemetry sampler for Linux (RAPL/NVML/battery) and macOS (MacPowerReader)."""
     def __init__(self, sys_root='/sys', clock=time.monotonic, sleep=time.sleep, db=None):
         self.sys_root = sys_root
         self.clock = clock
@@ -1958,7 +2216,7 @@ class PowerSampler:
         self.gpu_tdp = get_gpu_tdp(self.sys_root, db=self.db)
         self.psu_ceiling = calculate_recommended_psu(self.cpu_tdp, self.gpu_tdp, sys_profile=self.sys_profile)
         # Refreshed behind every sample, so a reading is one sample old at most.
-        self.mac_power = BackgroundProbe(lambda: read_macos_powermetrics(), interval=0)
+        self.mac_power = BackgroundProbe(MacPowerReader(clock=clock, sleep=sleep).read, interval=0)
 
     def prime(self):
         """Optionally capture an initial RAPL baseline for single-shot invocations."""
@@ -1979,11 +2237,17 @@ class PowerSampler:
             pm = self.mac_power.read() or {}
             cpu_watts = pm.get('cpuWatts')
             gpu_watts = pm.get('gpuWatts')
-            total_watts = pm.get('combinedWatts')
-            if total_watts is None and (cpu_watts is not None or gpu_watts is not None):
-                total_watts = round((cpu_watts or 0.0) + (gpu_watts or 0.0), 2)
-            if total_watts is not None or cpu_watts is not None or gpu_watts is not None:
-                source = "powermetrics"
+            split = pm.get('split')
+            total_watts = pm.get('systemWatts')
+            if total_watts is not None:
+                source = "system+" + split if split else "system"
+            else:
+                # No figure for the whole machine: the chip's parts stand in for it.
+                total_watts = pm.get('combinedWatts')
+                if total_watts is None and (cpu_watts is not None or gpu_watts is not None):
+                    total_watts = round((cpu_watts or 0.0) + (gpu_watts or 0.0), 2)
+                if total_watts is not None:
+                    source = split or "powermetrics"
         elif sys.platform == "win32":
             gpu_watts = get_gpu_power(self.sys_root)
             if gpu_watts is not None:
@@ -2166,7 +2430,7 @@ class MetricsHistoryDB:
                 net_down_kbps REAL,                  -- Download speed KB/s
                 net_up_kbps REAL,                    -- Upload speed KB/s
                 system_watts REAL,                   -- System total Watts
-                power_source TEXT                    -- Source ("rapl+nvml", "powermetrics", "battery")
+                power_source TEXT                    -- Source ("rapl+nvml", "system+powermetrics", "battery")
             );
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_metrics_samples_timestamp ON metrics_samples(timestamp);")

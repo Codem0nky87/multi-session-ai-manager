@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import subprocess
 import sys
@@ -605,6 +606,17 @@ Combined Power (CPU + GPU + ANE): 4340 mW
         with patch.object(m.subprocess, 'check_output', return_value=sample_output.encode()):
             res = m.read_macos_powermetrics()
             self.assertEqual(res['combinedWatts'], 4.34)
+
+    def test_powermetrics_that_sudo_refuses_is_told_apart_from_a_slow_one(self):
+        refused = subprocess.CalledProcessError(1, ['sudo'])
+        with patch.object(m.subprocess, 'check_output', side_effect=refused):
+            self.assertIsNone(m.read_macos_powermetrics())
+        with patch.object(m.subprocess, 'check_output', side_effect=FileNotFoundError):
+            self.assertIsNone(m.read_macos_powermetrics())
+        slow = subprocess.TimeoutExpired(['sudo'], 5)
+        with patch.object(m.subprocess, 'check_output', side_effect=slow):
+            self.assertEqual(m.read_macos_powermetrics(),
+                             {'cpuWatts': None, 'gpuWatts': None, 'combinedWatts': None})
 
     def test_linux_battery_discharge_parsing(self):
         # 1. power_now (uW -> W)
@@ -1758,6 +1770,7 @@ class BackgroundProbeTests(unittest.TestCase):
                 patch.object(m.sys, 'platform', 'darwin'), \
                 patch.object(m, 'get_cpu_tdp', return_value=None), \
                 patch.object(m, 'get_gpu_tdp', return_value=None), \
+                patch.object(m.MacSensor, 'value', return_value=None), \
                 patch.object(m, 'read_macos_powermetrics', side_effect=powermetrics):
             sampler = m.PowerSampler(sys_root=root)
             first = sampler.sample(now=0.0)
@@ -1770,6 +1783,169 @@ class BackgroundProbeTests(unittest.TestCase):
         self.assertEqual((first['totalWatts'], first['source']), (1.5, 'powermetrics'))
         self.assertEqual(second['totalWatts'], 1.5, 'the last reading stands in meanwhile')
         self.assertLess(waited, 1.0)
+
+
+class Figures:
+    """Stands in for a sensor: hands out the figures it was given, then None."""
+
+    def __init__(self, *figures):
+        self.figures = list(figures)
+        self.reads = 0
+
+    def value(self):
+        self.reads += 1
+        return self.figures.pop(0) if self.figures else None
+
+
+class MacPowerTests(unittest.TestCase):
+    """A Mac whose owner has not allowed `sudo` without a password showed no power
+    at all: `sudo -n powermetrics` was the only source. Seen on an M6 Mac mini."""
+
+    def reader(self, system=(), gpu=()):
+        self.now = [0.0]
+        self.slept = []
+
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.now[0] += seconds
+
+        return m.MacPowerReader(clock=lambda: self.now[0], sleep=sleep,
+                                system_power=Figures(*system), gpu_energy=Figures(*gpu))
+
+    def test_a_mac_without_sudo_still_reports_the_machine_and_the_gpu(self):
+        reader = self.reader(system=[4.55, 30.1], gpu=[100.0, 100.01, 100.61])
+        with patch.object(m, 'read_macos_powermetrics', return_value=None):
+            first = reader.read()
+            self.now[0] += 2.0
+            second = reader.read()
+        self.assertEqual(first, {'systemWatts': 4.55, 'cpuWatts': None, 'gpuWatts': 0.04,
+                                 'combinedWatts': None, 'split': 'ioreport'})
+        self.assertEqual(self.slept, [0.25], 'only the first reading waits for something to compare with')
+        self.assertEqual((second['systemWatts'], second['gpuWatts']), (30.1, 0.3))
+
+    def test_a_refusing_sudo_is_asked_again_only_after_ten_minutes(self):
+        reader = self.reader()
+        with patch.object(m, 'read_macos_powermetrics', return_value=None) as powermetrics:
+            for moment in (0.0, 2.0, 300.0, 599.0):
+                self.now[0] = moment
+                reader.read()
+            self.assertEqual(powermetrics.call_count, 1)
+            self.now[0] = 601.0
+            reader.read()
+            self.assertEqual(powermetrics.call_count, 2)
+
+    def test_a_slow_powermetrics_is_asked_again_at_the_next_reading(self):
+        reader = self.reader()
+        nothing = {'cpuWatts': None, 'gpuWatts': None, 'combinedWatts': None}
+        answer = {'cpuWatts': 4.3, 'gpuWatts': 0.04, 'combinedWatts': 4.34}
+        with patch.object(m, 'read_macos_powermetrics', side_effect=[nothing, answer]):
+            self.assertEqual(reader.read()['split'], None)
+            self.now[0] = 2.0
+            reading = reader.read()
+        self.assertEqual((reading['cpuWatts'], reading['gpuWatts'], reading['split']), (4.3, 0.04, 'powermetrics'))
+
+    def test_powermetrics_figures_are_used_where_sudo_allows_it(self):
+        reader = self.reader(system=[22.6], gpu=[1.0, 2.0])
+        answer = {'cpuWatts': 16.3, 'gpuWatts': 0.0, 'combinedWatts': 16.3}
+        with patch.object(m, 'read_macos_powermetrics', return_value=answer):
+            reading = reader.read()
+        self.assertEqual(reading, {'systemWatts': 22.6, 'cpuWatts': 16.3, 'gpuWatts': 0.0,
+                                   'combinedWatts': 16.3, 'split': 'powermetrics'})
+        self.assertEqual(reader.gpu_energy.reads, 0, 'the counter is left alone when the GPU figure is there')
+
+    def test_a_gpu_counter_that_was_reset_gives_no_figure_for_that_reading(self):
+        reader = self.reader(gpu=[500.0, 500.5, 3.0, 4.0])
+        with patch.object(m, 'read_macos_powermetrics', return_value=None):
+            self.assertEqual(reader.read()['gpuWatts'], 2.0)
+            self.now[0] += 2.0
+            self.assertIsNone(reader.read()['gpuWatts'])
+            self.now[0] += 2.0
+            self.assertEqual(reader.read()['gpuWatts'], 0.5)
+
+    def test_an_old_gpu_reading_is_not_compared_with(self):
+        reader = self.reader(gpu=[10.0, 10.5, 900.0, 900.25])
+        with patch.object(m, 'read_macos_powermetrics', return_value=None):
+            reader.read()
+            self.now[0] += 3600.0
+            self.assertEqual(reader.read()['gpuWatts'], 1.0)
+        self.assertEqual(self.slept, [0.25, 0.25])
+
+    def sample(self, reading):
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(m.sys, 'platform', 'darwin'), \
+                patch.object(m, 'get_cpu_tdp', return_value=None), \
+                patch.object(m, 'get_gpu_tdp', return_value=None), \
+                patch.object(m.MacPowerReader, 'read', return_value=reading):
+            cpu, gpu = {}, {}
+            power = m.PowerSampler(sys_root=root).sample(now=0.0, cpu_info=cpu, gpu_info=gpu)
+        self.assertEqual((cpu['powerWatts'], gpu['powerWatts']), (power['cpuWatts'], power['gpuWatts']))
+        return power['totalWatts'], power['cpuWatts'], power['gpuWatts'], power['source']
+
+    def test_the_total_is_the_whole_machine_where_the_mac_reports_it(self):
+        self.assertEqual(self.sample({'systemWatts': 29.98, 'cpuWatts': None, 'gpuWatts': 0.04,
+                                      'combinedWatts': None, 'split': 'ioreport'}),
+                         (29.98, None, 0.04, 'system+ioreport'))
+        self.assertEqual(self.sample({'systemWatts': 22.6, 'cpuWatts': 16.3, 'gpuWatts': 0.0,
+                                      'combinedWatts': 16.3, 'split': 'powermetrics'}),
+                         (22.6, 16.3, 0.0, 'system+powermetrics'))
+        self.assertEqual(self.sample({'systemWatts': 5.0, 'cpuWatts': None, 'gpuWatts': None,
+                                      'combinedWatts': None, 'split': None}),
+                         (5.0, None, None, 'system'))
+
+    def test_without_a_figure_for_the_machine_the_chip_stands_in(self):
+        self.assertEqual(self.sample({'systemWatts': None, 'cpuWatts': 4.3, 'gpuWatts': 0.04,
+                                      'combinedWatts': 4.34, 'split': 'powermetrics'}),
+                         (4.34, 4.3, 0.04, 'powermetrics'))
+        self.assertEqual(self.sample({'systemWatts': None, 'cpuWatts': None, 'gpuWatts': 0.5,
+                                      'combinedWatts': None, 'split': 'ioreport'}),
+                         (0.5, None, 0.5, 'ioreport'))
+        self.assertEqual(self.sample({'systemWatts': None, 'cpuWatts': None, 'gpuWatts': None,
+                                      'combinedWatts': None, 'split': None}),
+                         (None, None, None, 'none'))
+
+    def test_a_sensor_this_machine_lacks_is_asked_three_times(self):
+        opened = []
+
+        class Missing(m.MacSensor):
+            def _open(self):
+                opened.append(1)
+                raise OSError('not here')
+
+        sensor = Missing()
+        self.assertEqual([sensor.value() for _ in range(6)], [None] * 6)
+        self.assertEqual(len(opened), 3)
+
+    def test_a_sensor_that_fails_once_is_opened_again(self):
+        answers = [OSError('once'), 7.0, 8.0]
+        opened = []
+
+        class Flaky(m.MacSensor):
+            def _open(self):
+                opened.append(1)
+
+                def read():
+                    answer = answers.pop(0)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                return read
+
+        sensor = Flaky()
+        self.assertEqual([sensor.value() for _ in range(3)], [None, 7.0, 8.0])
+        self.assertEqual(len(opened), 2)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and platform.machine() == 'arm64',
+                         'the sensors of a Mac with Apple silicon')
+    def test_this_mac_reports_its_draw_without_any_rights(self):
+        system, gpu = m.MacSystemPower(), m.MacGPUEnergy()
+        watts = system.value()
+        self.assertIsNotNone(watts, 'the system management controller gives the machine\'s draw')
+        self.assertTrue(0 < watts < 2000, watts)
+        before = gpu.value()
+        time.sleep(0.3)
+        after = gpu.value()
+        self.assertIsNotNone(before, 'the GPU has an energy counter')
+        self.assertGreaterEqual(after, before)
 
 
 if __name__ == '__main__':
