@@ -1801,6 +1801,11 @@ class MacPowerTests(unittest.TestCase):
     """A Mac whose owner has not allowed `sudo` without a password showed no power
     at all: `sudo -n powermetrics` was the only source. Seen on an M6 Mac mini."""
 
+    def setUp(self):
+        adapter = patch.object(m, 'read_mac_adapter_watts', return_value=None)
+        self.adapter = adapter.start()
+        self.addCleanup(adapter.stop)
+
     def reader(self, system=(), gpu=()):
         self.now = [0.0]
         self.slept = []
@@ -1819,7 +1824,7 @@ class MacPowerTests(unittest.TestCase):
             self.now[0] += 2.0
             second = reader.read()
         self.assertEqual(first, {'systemWatts': 4.55, 'cpuWatts': None, 'gpuWatts': 0.04,
-                                 'combinedWatts': None, 'split': 'ioreport'})
+                                 'combinedWatts': None, 'split': 'ioreport', 'adapterWatts': None})
         self.assertEqual(self.slept, [0.25], 'only the first reading waits for something to compare with')
         self.assertEqual((second['systemWatts'], second['gpuWatts']), (30.1, 0.3))
 
@@ -1878,7 +1883,7 @@ class MacPowerTests(unittest.TestCase):
         with patch.object(m, 'read_macos_powermetrics', return_value=answer):
             reading = reader.read()
         self.assertEqual(reading, {'systemWatts': 22.6, 'cpuWatts': 16.3, 'gpuWatts': 0.0,
-                                   'combinedWatts': 16.3, 'split': 'powermetrics'})
+                                   'combinedWatts': 16.3, 'split': 'powermetrics', 'adapterWatts': None})
         self.assertEqual(reader.gpu_energy.reads, 0, 'the counter is left alone when the GPU figure is there')
 
     def test_a_gpu_counter_that_was_reset_gives_no_figure_for_that_reading(self):
@@ -1974,6 +1979,150 @@ class MacPowerTests(unittest.TestCase):
         after = gpu.value()
         self.assertIsNotNone(before, 'the GPU has an energy counter')
         self.assertGreaterEqual(after, before)
+
+
+class MacHardwareTests(unittest.TestCase):
+    """Both of the first two Macs showed a "PSU capacity" of 250 W, worked out with
+    the formula for a self-built PC. A Mac mini's supply is 155 W by Apple's own
+    figures, and a laptop's is the adapter it is plugged into."""
+
+    MINI = """+-o product  <class IOPlatformDevice, id 0x10000011f, registered, matched, active, busy 0, retain 8>
+    {
+      "product-description" = <"Mac mini (M6)">
+      "product-soc-name" = <"Apple M6">
+      "product-name" = <"Mac mini (M6)">
+    }
+"""
+
+    def battery(self, **entry):
+        return plistlib.dumps([entry])
+
+    def test_a_mac_is_known_by_its_own_name_and_its_chip(self):
+        self.assertEqual(m.parse_mac_product_name(self.MINI), 'Mac mini (M6) Apple M6')
+        laptop = self.MINI.replace('Mac mini (M6)', 'MacBook Air (13-inch, M3, 2024)').replace('Apple M6', 'Apple M3')
+        self.assertEqual(m.parse_mac_product_name(laptop), 'MacBook Air (13-inch, M3, 2024) Apple M3')
+        self.assertEqual(m.parse_mac_product_name('"product-name" = <"Mac mini (2024)">'), 'Mac mini (2024)')
+        self.assertIsNone(m.parse_mac_product_name('"product-soc-name" = <"Apple M6">'))
+        self.assertIsNone(m.parse_mac_product_name(''))
+
+    def test_only_the_machine_itself_is_asked_for_its_name(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(m.sys, 'platform', 'darwin'), \
+                patch.object(m, 'mac_product_name', return_value='Mac mini (M6) Apple M6') as asked:
+            self.assertIsNone(m.get_system_product_name(sys_root=root))
+            self.assertEqual(asked.call_count, 0)
+            # A Mac has none of the files a Linux machine names itself in.
+            with patch.object(m.Path, 'is_file', return_value=False):
+                self.assertEqual(m.get_system_product_name(sys_root='/sys'), 'Mac mini (M6) Apple M6')
+        with patch.object(m.sys, 'platform', 'linux'), \
+                patch.object(m, 'mac_product_name', side_effect=AssertionError('not a Mac')):
+            m.get_system_product_name(sys_root='/nowhere')
+
+    def test_a_mac_mini_has_apples_figures(self):
+        db = m.load_hardware_db()
+        expected = {
+            'Mac mini (M6) Apple M6': (4.0, 70.0, 155.0),
+            'Mac mini (M5 Pro) Apple M5 Pro': (6.0, 145.0, 155.0),
+            'Mac mini (2024) Apple M4 Pro': (5.0, 140.0, 155.0),
+            'Mac mini (2024) Apple M4': (4.0, 65.0, 155.0),
+            'Mac mini (2023) Apple M2 Pro': (7.0, 100.0, 185.0),
+            'Mac mini (2023) Apple M2': (7.0, 50.0, 150.0),
+            'Mac mini (M1, 2020) Apple M1': (6.8, 39.0, 150.0),
+        }
+        for name, (idle, full, supply) in expected.items():
+            profile = m.match_system_profile(sys_name=name, db=db)
+            self.assertIsNotNone(profile, name)
+            self.assertEqual((profile['idle_watts'], profile['full_load_watts'], profile['psu_capacity_watts']),
+                             (idle, full, supply), name)
+            self.assertEqual(m.calculate_recommended_psu(30.0, None, sys_profile=profile), supply)
+            # Apple gives no TDP, so the profile must not pretend to one.
+            self.assertNotIn('cpu_tdp_watts', profile)
+            self.assertNotIn('soc_tdp_watts', profile)
+            self.assertNotIn('gpu_tdp_watts', profile)
+
+    def test_a_mac_without_figures_of_its_own_matches_nothing(self):
+        db = m.load_hardware_db()
+        for name in ('MacBook Air (13-inch, M3, 2024) Apple M3', 'Mac Studio (2025) Apple M4 Max',
+                     'Mac mini (2024)', 'Mac mini (2018) Intel'):
+            self.assertIsNone(m.match_system_profile(sys_name=name, db=db), name)
+
+    def test_the_longest_name_wins_whatever_the_order(self):
+        db = {'systems': {
+            'Short': {'match_strings': ['Mac mini (2024) Apple M4'], 'psu_capacity_watts': 1.0},
+            'Long': {'match_strings': ['Mac mini (2024) Apple M4 Pro'], 'psu_capacity_watts': 2.0},
+        }}
+        self.assertEqual(m.match_system_profile(sys_name='Mac mini (2024) Apple M4 Pro', db=db)['psu_capacity_watts'], 2.0)
+        self.assertEqual(m.match_system_profile(sys_name='Mac mini (2024) Apple M4', db=db)['psu_capacity_watts'], 1.0)
+        spark = m.match_system_profile(sys_name='NVIDIA_DGX_Spark', db=m.load_hardware_db())
+        self.assertEqual(spark['psu_capacity_watts'], 240.0, 'the systems that were there still match')
+
+    def test_an_apple_chip_gets_its_tier_not_a_neighbours_row(self):
+        db = m.load_hardware_db()
+        self.assertEqual(m.get_cpu_tdp(model_name='Apple M6', db=db), 30.0)
+        self.assertEqual(m.get_cpu_tdp(model_name='Apple M5', db=db), 30.0)
+        self.assertEqual(m.get_cpu_tdp(model_name='Apple M5 Pro', db=db), 45.0)
+        self.assertEqual(m.get_cpu_tdp(model_name='Apple M5 Ultra', db=db), 120.0)
+        self.assertEqual(m.get_cpu_tdp(model_name='Apple M3', db=db), 30.0)
+
+    def test_the_adapter_a_laptop_is_plugged_into(self):
+        plugged = self.battery(BatteryInstalled=True, ExternalConnected=True,
+                               AdapterDetails={'Watts': 33, 'FamilyCode': 18446744073172697098})
+        self.assertEqual(m.parse_mac_adapter_watts(plugged), 33.0)
+        on_battery = self.battery(BatteryInstalled=True, ExternalConnected=False, AdapterDetails={'FamilyCode': 0})
+        self.assertEqual(m.parse_mac_adapter_watts(on_battery), 0.0)
+        desktop = self.battery(BatteryInstalled=False, ExternalConnected=True, AdapterDetails={'FamilyCode': 0})
+        self.assertIsNone(m.parse_mac_adapter_watts(desktop), 'a desktop has the entry, and no battery')
+        self.assertIsNone(m.parse_mac_adapter_watts(plistlib.dumps([])))
+        self.assertIsNone(m.parse_mac_adapter_watts(b'not a property list'))
+
+    def reader(self):
+        self.now = [0.0]
+        return m.MacPowerReader(clock=lambda: self.now[0], sleep=lambda seconds: None,
+                                system_power=Figures(), gpu_energy=Figures())
+
+    def test_the_adapter_is_looked_at_twice_a_minute_at_most(self):
+        reader = self.reader()
+        with patch.object(m, 'read_macos_powermetrics', return_value=None), \
+                patch.object(m, 'read_mac_adapter_watts', side_effect=[33.0, 0.0, 70.0]) as asked:
+            seen = []
+            for moment in (0.0, 2.0, 29.0, 31.0, 40.0, 61.0):
+                self.now[0] = moment
+                seen.append(reader.read()['adapterWatts'])
+        self.assertEqual(seen, [33.0, 33.0, 33.0, 0.0, 0.0, 70.0])
+        self.assertEqual(asked.call_count, 3)
+
+    def test_a_desktop_is_asked_for_an_adapter_once(self):
+        reader = self.reader()
+        with patch.object(m, 'read_macos_powermetrics', return_value=None), \
+                patch.object(m, 'read_mac_adapter_watts', return_value=None) as asked:
+            for moment in (0.0, 100.0, 1000.0):
+                self.now[0] = moment
+                self.assertIsNone(reader.read()['adapterWatts'])
+        self.assertEqual(asked.call_count, 1)
+
+    def supply(self, readings, name=None):
+        answers = []
+        with tempfile.TemporaryDirectory() as root, patch.object(m.sys, 'platform', 'darwin'), \
+                patch.object(m, 'get_system_product_name', return_value=name), \
+                patch.object(m, 'get_cpu_tdp', return_value=30.0), patch.object(m, 'get_gpu_tdp', return_value=None):
+            sampler = m.PowerSampler(sys_root=root)
+            for adapter in readings:
+                reading = {'systemWatts': 5.0, 'cpuWatts': None, 'gpuWatts': None, 'combinedWatts': None,
+                           'split': None, 'adapterWatts': adapter}
+                with patch.object(sampler.mac_power, 'read', return_value=reading):
+                    power = sampler.sample(now=0.0)
+                answers.append((power['psuCeilingWatts'], power['psuSource']))
+        return answers
+
+    def test_a_laptops_supply_is_its_adapter_and_stays_so_on_battery(self):
+        self.assertEqual(self.supply([33.0, 0.0, 70.0, 0.0]),
+                         [(33.0, 'adapter'), (33.0, 'adapter'), (70.0, 'adapter'), (70.0, 'adapter')])
+
+    def test_a_laptop_never_seen_on_an_adapter_keeps_the_estimate(self):
+        self.assertEqual(self.supply([0.0]), [(250.0, 'estimate')])
+
+    def test_a_desktop_with_apples_figures_shows_them(self):
+        self.assertEqual(self.supply([None], name='Mac mini (M6) Apple M6'), [(155.0, 'system')])
+        self.assertEqual(self.supply([None], name='Mac Studio (2025) Apple M4 Max'), [(250.0, 'estimate')])
 
 
 if __name__ == '__main__':

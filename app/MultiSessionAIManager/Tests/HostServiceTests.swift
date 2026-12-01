@@ -262,9 +262,14 @@ import Testing
         }
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let root = try #require(json)
-        #expect(root["version"] as? String == "2026.11.06.1")
+        #expect(root["version"] as? String == "2026.12.01.1")
         let systems = try #require(root["systems"] as? [String: Any])
         #expect(systems["NVIDIA DGX Spark"] != nil)
+        // Apple's own figures for a Mac mini: its supply, not a TDP it never published.
+        let mini = try #require(systems["Apple Mac mini (M6)"] as? [String: Any])
+        #expect(mini["psu_capacity_watts"] as? Double == 155.0)
+        #expect(mini["full_load_watts"] as? Double == 70.0)
+        #expect(mini["soc_tdp_watts"] == nil)
         let spark = try #require(systems["NVIDIA DGX Spark"] as? [String: Any])
         #expect(spark["soc_name"] as? String == "NVIDIA GB10")
         #expect(spark["soc_tdp_watts"] as? Double == 140.0)

@@ -138,7 +138,7 @@ struct PowerMetricsDetailView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Recommended PSU info")
                         .popover(isPresented: $showingPsuInfo) {
-                            PowerMetricsPsuInfoView()
+                            PowerMetricsPsuInfoView(source: metrics.psuSource)
                         }
                     }
                     Text(PowerMetrics.formatWatts(psuCeiling))
@@ -193,32 +193,52 @@ struct PowerMetricsPsuInfoView: View {
     static let formula = "(CPU TDP + GPU TDP + 80W) × 1.4"
     static let explanation = "Because standard power supplies do not expose digital sensors over system buses, this capacity ceiling is estimated as:\n(CPU TDP + GPU TDP + 80W) × 1.4\nrounded up to standard PSU sizes (e.g. 650W, 750W, 850W, 1000W) to accommodate transient spikes and motherboard/drive draw."
 
+    static let knownTitle = "Power Supply Capacity"
+    static let systemExplanation = "The maker's own figure for this machine's power supply: what it can deliver continuously. Nothing is estimated."
+    static let adapterExplanation = "The rating of the power adapter this laptop is plugged into, or was last plugged into, as the laptop reports it."
+
+    /// Where the host says the figure is from; see `PowerMetrics.psuSource`.
+    var source: String? = nil
+
     private let accent = Color.yellow
 
+    /// What to say about a figure that was not worked out with the formula.
+    /// Nil for an estimate, and for a host service too old to say.
+    static func knownExplanation(for source: String?) -> String? {
+        switch source {
+        case "system": return systemExplanation
+        case "adapter": return adapterExplanation
+        default: return nil
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let known = Self.knownExplanation(for: source)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: "info.circle.fill")
                     .foregroundStyle(accent)
-                Text(Self.title)
+                Text(known == nil ? Self.title : Self.knownTitle)
                     .font(HerdrTheme.mono(.caption, weight: .bold))
                     .foregroundStyle(HerdrTheme.text)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("ESTIMATED CEILING")
-                    .font(HerdrTheme.mono(.caption2, weight: .bold))
-                    .foregroundStyle(HerdrTheme.subtext)
-                    .tracking(1)
-                Text(Self.formula)
-                    .font(HerdrTheme.mono(.caption, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(HerdrTheme.panel, in: RoundedRectangle(cornerRadius: 6))
+            if known == nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ESTIMATED CEILING")
+                        .font(HerdrTheme.mono(.caption2, weight: .bold))
+                        .foregroundStyle(HerdrTheme.subtext)
+                        .tracking(1)
+                    Text(Self.formula)
+                        .font(HerdrTheme.mono(.caption, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(HerdrTheme.panel, in: RoundedRectangle(cornerRadius: 6))
+                }
             }
 
-            Text(Self.explanation)
+            Text(known ?? Self.explanation)
                 .font(HerdrTheme.mono(.caption2))
                 .foregroundStyle(HerdrTheme.subtext)
                 .fixedSize(horizontal: false, vertical: true)

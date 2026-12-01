@@ -170,4 +170,33 @@ import SwiftUI
         let psuInfoView = PowerMetricsPsuInfoView()
         let _ = psuInfoView.body
     }
+
+    // MARK: - Where the power supply figure is from
+
+    @Test func aFigureTheHostKnowsIsNotExplainedWithTheFormula() {
+        // A Mac mini showed "155W" under a text saying it was estimated from
+        // TDPs; it is Apple's own figure for that machine.
+        let system = PowerMetricsPsuInfoView.knownExplanation(for: "system")
+        #expect(system?.contains("maker's own figure") == true)
+        #expect(system?.contains("TDP") == false)
+        let adapter = PowerMetricsPsuInfoView.knownExplanation(for: "adapter")
+        #expect(adapter?.contains("power adapter") == true)
+        #expect(adapter?.contains("TDP") == false)
+        // An estimate, and a host service too old to say, keep the formula.
+        #expect(PowerMetricsPsuInfoView.knownExplanation(for: "estimate") == nil)
+        #expect(PowerMetricsPsuInfoView.knownExplanation(for: nil) == nil)
+        let _ = PowerMetricsPsuInfoView(source: "system").body
+        let _ = PowerMetricsPsuInfoView(source: "adapter").body
+    }
+
+    @Test func theHostSaysWhereItsPowerSupplyFigureIsFrom() throws {
+        let known = try JSONDecoder().decode(PowerMetrics.self, from: Data(
+            #"{"totalWatts":2.75,"cpuWatts":0.99,"gpuWatts":0.0,"source":"system+powermetrics","cpuTdpWatts":30.0,"gpuTdpWatts":null,"psuCeilingWatts":155.0,"psuSource":"system"}"#.utf8))
+        #expect(known.psuSource == "system")
+        #expect(known.effectivePsuWatts == 155.0)
+        #expect(known.gpuTdpWatts == nil)
+        let older = try JSONDecoder().decode(PowerMetrics.self, from: Data(
+            #"{"totalWatts":80.0,"source":"rapl+nvml","psuCeilingWatts":850.0}"#.utf8))
+        #expect(older.psuSource == nil)
+    }
 }

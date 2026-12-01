@@ -1,5 +1,5 @@
 {
-  "version": "2026.11.06.1",
+  "version": "2026.12.01.1",
   "schema_version": "2026.11.06.1",
   "systems": {
     "NVIDIA DGX Spark": {
@@ -25,6 +25,83 @@
       "cpu_tdp_watts": 280.0,
       "gpu_tdp_watts": 1600.0,
       "psu_capacity_watts": 1500.0
+    },
+    "Apple Mac mini (M6)": {
+      "match_strings": [
+        "Mac mini (M6) Apple M6"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M6",
+      "idle_watts": 4.0,
+      "full_load_watts": 70.0,
+      "psu_capacity_watts": 155.0,
+      "notes": "Apple's figures: 4 W idle and 70 W at most, measured at the wall (support.apple.com/103253); power supply rated for 155 W of continuous power (support.apple.com/128108). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (M5 Pro)": {
+      "match_strings": [
+        "Mac mini (M5 Pro) Apple M5 Pro"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M5 Pro",
+      "idle_watts": 6.0,
+      "full_load_watts": 145.0,
+      "psu_capacity_watts": 155.0,
+      "notes": "Apple's figures: 6 W idle and 145 W at most, measured at the wall (support.apple.com/103253); power supply rated for 155 W of continuous power (support.apple.com/128108). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (2024) M4 Pro": {
+      "match_strings": [
+        "Mac mini (2024) Apple M4 Pro"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M4 Pro",
+      "idle_watts": 5.0,
+      "full_load_watts": 140.0,
+      "psu_capacity_watts": 155.0,
+      "notes": "Apple's figures: 5 W idle and 140 W at most, measured at the wall (support.apple.com/103253); power supply rated for 155 W of continuous power (support.apple.com/121555). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (2024) M4": {
+      "match_strings": [
+        "Mac mini (2024) Apple M4"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M4",
+      "idle_watts": 4.0,
+      "full_load_watts": 65.0,
+      "psu_capacity_watts": 155.0,
+      "notes": "Apple's figures: 4 W idle and 65 W at most, measured at the wall (support.apple.com/103253); power supply rated for 155 W of continuous power (support.apple.com/121555). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (2023) M2 Pro": {
+      "match_strings": [
+        "Mac mini (2023) Apple M2 Pro"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M2 Pro",
+      "idle_watts": 7.0,
+      "full_load_watts": 100.0,
+      "psu_capacity_watts": 185.0,
+      "notes": "Apple's figures: 7 W idle and 100 W at most, measured at the wall (support.apple.com/103253); power supply rated for 185 W of continuous power (support.apple.com/111837). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (2023) M2": {
+      "match_strings": [
+        "Mac mini (2023) Apple M2"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M2",
+      "idle_watts": 7.0,
+      "full_load_watts": 50.0,
+      "psu_capacity_watts": 150.0,
+      "notes": "Apple's figures: 7 W idle and 50 W at most, measured at the wall (support.apple.com/103253); power supply rated for 150 W of continuous power (support.apple.com/111837). Apple publishes no TDP for the chip."
+    },
+    "Apple Mac mini (M1, 2020)": {
+      "match_strings": [
+        "Mac mini (M1, 2020) Apple M1"
+      ],
+      "architecture": "soc_integrated",
+      "soc_name": "Apple M1",
+      "idle_watts": 6.8,
+      "full_load_watts": 39.0,
+      "psu_capacity_watts": 150.0,
+      "notes": "Apple's figures: 6.8 W idle and 39 W at most, measured at the wall (support.apple.com/103253); power supply rated for 150 W of continuous power (support.apple.com/111894). Apple publishes no TDP for the chip."
     }
   },
   "cpu": {

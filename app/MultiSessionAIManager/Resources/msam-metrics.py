@@ -15,7 +15,7 @@ import platform
 from pathlib import Path
 from datetime import datetime, timezone
 
-METRICS_VERSION = "2.6.1"
+METRICS_VERSION = "2.6.2"
 
 _mac_network_previous = None
 _mac_cpu_previous = None
@@ -1657,6 +1657,34 @@ class MacGPUEnergy(MacSensor):
         return read
 
 
+def parse_mac_adapter_watts(data):
+    """The rating of the power adapter a Mac laptop is connected to, in Watts,
+    from `ioreg -a -r -c AppleSmartBattery`. 0.0 for a laptop running on its
+    battery, None for a Mac without one (a desktop has the entry too)."""
+    try:
+        entries = plistlib.loads(data)
+    except Exception:
+        return None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or entry.get('BatteryInstalled') is not True:
+            continue
+        details = entry.get('AdapterDetails')
+        watts = details.get('Watts') if isinstance(details, dict) else None
+        if isinstance(watts, int) and not isinstance(watts, bool) and 0 < watts < 1000:
+            return float(watts)
+        return 0.0
+    return None
+
+
+def read_mac_adapter_watts():
+    try:
+        out = subprocess.check_output(['ioreg', '-a', '-r', '-c', 'AppleSmartBattery', '-d', '1'],
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return parse_mac_adapter_watts(out)
+
+
 class MacPowerReader:
     """A Mac's power draw, each figure from the first source that has it.
 
@@ -1669,6 +1697,8 @@ class MacPowerReader:
     RETRY_SECONDS = 600.0
     # A GPU counter read longer ago than this is no base for the next figure.
     STALE_SECONDS = 30.0
+    # An adapter is plugged in or pulled now and then, not every second.
+    ADAPTER_SECONDS = 30.0
 
     def __init__(self, clock=time.monotonic, sleep=time.sleep, system_power=None, gpu_energy=None):
         self.clock = clock
@@ -1678,6 +1708,9 @@ class MacPowerReader:
         self._gpu_previous = None  # (joules, time)
         self._refused_at = None
         self._refused_rules = None
+        self._adapter = None       # watts, or 0.0 on battery
+        self._adapter_at = None
+        self._no_battery = False   # a desktop is asked once
 
     def read(self):
         split = self._powermetrics() or {}
@@ -1688,7 +1721,18 @@ class MacPowerReader:
             if gpu is not None and source is None:
                 source = 'ioreport'
         return {'systemWatts': self.system_power.value(), 'cpuWatts': cpu, 'gpuWatts': gpu,
-                'combinedWatts': split.get('combinedWatts'), 'split': source}
+                'combinedWatts': split.get('combinedWatts'), 'split': source,
+                'adapterWatts': self._adapter_watts()}
+
+    def _adapter_watts(self):
+        now = self.clock()
+        if self._no_battery:
+            return None
+        if self._adapter_at is None or now - self._adapter_at >= self.ADAPTER_SECONDS:
+            watts = read_mac_adapter_watts()
+            self._no_battery = watts is None and self._adapter_at is None
+            self._adapter, self._adapter_at = watts, now
+        return self._adapter
 
     def _powermetrics(self):
         now = self.clock()
@@ -1781,7 +1825,39 @@ def get_system_product_name(sys_root="/sys") -> str | None:
                     return val
         except OSError:
             pass
+    # Only for the machine itself: a caller that names another root is a test.
+    if sys.platform == "darwin" and str(sys_root) == "/sys":
+        return mac_product_name()
     return None
+
+
+def parse_mac_product_name(text):
+    """What a Mac calls itself, followed by its chip, from `ioreg -r -n product
+    -d 1`: "Mac mini (2024) Apple M4 Pro". The chip is part of it because one
+    name covers machines with different chips and power supplies."""
+    found = {}
+    for key in ('product-name', 'product-soc-name'):
+        match = re.search(r'"%s"\s*=\s*<"([^"]*)">' % re.escape(key), text)
+        if match and match.group(1).strip():
+            found[key] = match.group(1).strip()
+    if 'product-name' not in found:
+        return None
+    return ' '.join(found[key] for key in ('product-name', 'product-soc-name') if key in found)
+
+
+_mac_product_name = False  # False until asked: the answer never changes.
+
+
+def mac_product_name():
+    global _mac_product_name
+    if _mac_product_name is False:
+        try:
+            out = subprocess.check_output(['ioreg', '-r', '-n', 'product', '-d', '1'],
+                                          stderr=subprocess.DEVNULL, timeout=5).decode('utf-8', 'replace')
+            _mac_product_name = parse_mac_product_name(out)
+        except (subprocess.SubprocessError, OSError):
+            _mac_product_name = None
+    return _mac_product_name
 
 
 def _normalize_hardware_name(name: str) -> str:
@@ -1804,16 +1880,19 @@ def match_system_profile(sys_name=None, sys_root="/sys", db=None) -> dict | None
     target = _normalize_hardware_name(sys_name)
     target_compact = re.sub(r'[^A-Z0-9]', '', target)
 
-    # Check each system profile
+    # The longest name first, whichever profile it belongs to: a machine with an
+    # "M4 Pro" must not be taken for the one with an "M4".
+    patterns = []
     for sys_key, profile in db["systems"].items():
-        patterns = [sys_key] + list(profile.get("match_strings", []))
-        for pat in sorted(patterns, key=len, reverse=True):
-            norm_pat = _normalize_hardware_name(pat)
-            pat_compact = re.sub(r'[^A-Z0-9]', '', norm_pat)
-            if norm_pat == target or (len(norm_pat) >= 3 and norm_pat in target):
-                return profile
-            if pat_compact and (pat_compact == target_compact or (len(pat_compact) >= 5 and pat_compact in target_compact)):
-                return profile
+        if isinstance(profile, dict):
+            for pat in [sys_key] + list(profile.get("match_strings", [])):
+                patterns.append((_normalize_hardware_name(pat), profile))
+    for norm_pat, profile in sorted(patterns, key=lambda item: len(item[0]), reverse=True):
+        pat_compact = re.sub(r'[^A-Z0-9]', '', norm_pat)
+        if norm_pat == target or (len(norm_pat) >= 3 and norm_pat in target):
+            return profile
+        if pat_compact and (pat_compact == target_compact or (len(pat_compact) >= 5 and pat_compact in target_compact)):
+            return profile
 
     return None
 
@@ -1911,7 +1990,11 @@ def match_cpu_tdp_model(model_name: str, arch: str | None = None) -> float | Non
     if "DGX" in name or "SPARK" in name:
         return 140.0
 
-    # Apple Silicon
+    # Apple Silicon. Apple publishes no TDP for its chips, so these are
+    # estimates by tier. For the plain M5 and M6, Notebookcheck's analysis of
+    # the M6 puts all cores together at up to 30 W. What Apple does publish, a
+    # desktop's draw at the wall and its power supply, is in the hardware
+    # database's systems.
     if "APPLE" in name:
         if "ULTRA" in name:
             return 120.0
@@ -2233,6 +2316,11 @@ class PowerSampler:
         self.cpu_tdp = get_cpu_tdp(self.sys_root, db=self.db)
         self.gpu_tdp = get_gpu_tdp(self.sys_root, db=self.db)
         self.psu_ceiling = calculate_recommended_psu(self.cpu_tdp, self.gpu_tdp, sys_profile=self.sys_profile)
+        # "system": the maker's figure for this machine. "estimate": the formula.
+        known = isinstance(self.sys_profile, dict) and (self.sys_profile.get("psu_capacity_watts")
+                                                        or self.sys_profile.get("psu_watts")) is not None
+        self.psu_source = "system" if known else ("estimate" if self.psu_ceiling is not None else None)
+        self.mac_adapter = None  # the last adapter a Mac laptop was seen on
         # Refreshed behind every sample, so a reading is one sample old at most.
         self.mac_power = BackgroundProbe(MacPowerReader(clock=clock, sleep=sleep).read, interval=0)
 
@@ -2253,6 +2341,9 @@ class PowerSampler:
 
         if sys.platform == "darwin":
             pm = self.mac_power.read() or {}
+            # On battery the last adapter stands: the laptop has no other supply.
+            if pm.get('adapterWatts'):
+                self.mac_adapter = pm['adapterWatts']
             cpu_watts = pm.get('cpuWatts')
             gpu_watts = pm.get('gpuWatts')
             split = pm.get('split')
@@ -2332,7 +2423,8 @@ class PowerSampler:
             'source': source,
             'cpuTdpWatts': self.cpu_tdp,
             'gpuTdpWatts': self.gpu_tdp,
-            'psuCeilingWatts': self.psu_ceiling
+            'psuCeilingWatts': self.mac_adapter if self.mac_adapter else self.psu_ceiling,
+            'psuSource': "adapter" if self.mac_adapter else self.psu_source
         }
 
 

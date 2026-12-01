@@ -269,6 +269,10 @@ struct PowerMetrics: Decodable, Equatable {
     var cpuTdpWatts: Double?
     var gpuTdpWatts: Double?
     var psuCeilingWatts: Double?
+    /// Where the power supply figure is from: `system` for the maker's own
+    /// figure for this machine, `adapter` for the power adapter a laptop is
+    /// plugged into, `estimate` for the formula. Nil from an older host service.
+    var psuSource: String?
 
     var effectivePsuWatts: Double {
         guard let psuCeilingWatts, psuCeilingWatts.isFinite, psuCeilingWatts > 0 else {
@@ -293,7 +297,8 @@ struct PowerMetrics: Decodable, Equatable {
         source: String? = nil,
         cpuTdpWatts: Double? = nil,
         gpuTdpWatts: Double? = nil,
-        psuCeilingWatts: Double? = nil
+        psuCeilingWatts: Double? = nil,
+        psuSource: String? = nil
     ) {
         self.totalWatts = totalWatts
         self.cpuWatts = cpuWatts
@@ -302,11 +307,12 @@ struct PowerMetrics: Decodable, Equatable {
         self.cpuTdpWatts = cpuTdpWatts
         self.gpuTdpWatts = gpuTdpWatts
         self.psuCeilingWatts = psuCeilingWatts
+        self.psuSource = psuSource
     }
 
     enum CodingKeys: String, CodingKey {
         case totalWatts, cpuWatts, gpuWatts, source
-        case cpuTdpWatts, gpuTdpWatts, psuCeilingWatts
+        case cpuTdpWatts, gpuTdpWatts, psuCeilingWatts, psuSource
         case cpu_tdp_watts, gpu_tdp_watts, psu_ceiling_watts
     }
 
@@ -322,6 +328,7 @@ struct PowerMetrics: Decodable, Equatable {
             ?? container.decodeIfPresent(Double.self, forKey: .gpu_tdp_watts)
         psuCeilingWatts = try container.decodeIfPresent(Double.self, forKey: .psuCeilingWatts)
             ?? container.decodeIfPresent(Double.self, forKey: .psu_ceiling_watts)
+        psuSource = try container.decodeIfPresent(String.self, forKey: .psuSource)
     }
 
     static func formatWatts(_ value: Double?) -> String {
