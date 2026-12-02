@@ -19,6 +19,7 @@ or renamed. An absent or null field in an older collector remains usable.
 | `disk.disks[].volumes[].isCriticalMount` | Whether the mount contributes to overall capacity status |
 | `disk.physicalDisks` | Hardware inventory: `id`, `model`, `volumes: []`, optional Celsius `temperature`, GiB `totalGB`, and optional GiB `availableGB` |
 | `gpu.utilizationAvailable` | Whether utilization was measured; a known model alone does not imply an idle GPU |
+| `gpu.devices` | Every graphics card of the host, in the order they are numbered: `{index: Int, modelName: String, usagePercent: Number, utilizationAvailable: Bool, temperature: Number, memoryUsed: Number, memoryTotal: Number, powerWatts: Number or null}`; Celsius, MiB, Watts |
 
 Physical capacity comes from Linux sysfs, macOS `diskutil`, or Windows
 `Get-PhysicalDisk`. Physical `availableGB` means free space in attributable
@@ -97,6 +98,30 @@ Animations run at up to 20 fps while active, respect Reduce Motion, and live onl
 inside open detail views. Unknown GPU readings render as unavailable. GPU support
 remains dependent on host drivers: NVIDIA telemetry on Linux, IOAccelerator on
 macOS, and Windows counters/NVIDIA tooling on Windows.
+
+### Several graphics cards
+
+A host lists every card in `gpu.devices`. The other `gpu` fields are then the
+machine's figure: the average load of the cards that report one, the hottest
+card, memory and power added up, and a name such as `2 × Card A + Card B`. The
+bar, the history and the reports use that figure; the GPU detail lists the cards
+under it, each with its own load, temperature, power and memory, when there is
+more than one. On Linux, GPU TDP (and with it the power supply estimate) adds up
+the power limits of all cards.
+
+- **Linux:** every line `nvidia-smi` prints is a card.
+- **Windows:** NVIDIA cards come from `nvidia-smi`. Cards of other makers come
+  from Windows' own counters (`GPU Engine`, `GPU Adapter Memory`), which name an
+  adapter by an id; `HKLM\SOFTWARE\Microsoft\DirectX` maps that id to the
+  card's name and memory size. A card is as busy as its busiest engine.
+  Microsoft's software renderer and entries of cards that are gone are left out.
+  A card the counters do not know is named from `Win32_VideoController` (devices
+  on the PCI bus only), without figures; that includes a card running on
+  Windows' basic display driver for lack of its maker's, and leaves out the
+  display chip of a server's management controller. A machine with no cards to
+  tell apart (a virtual machine, a lone basic adapter) keeps its one adapter
+  under the load of everything Windows counts.
+- **macOS:** one GPU, no list.
 
 ## Largest files on a volume
 

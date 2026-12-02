@@ -199,7 +199,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(m.linux_temperature(str(self.root / 'sys')), 52.0)
 
     def test_linux_gpu_discrete_parsing(self):
-        output = b"45, 62, 8192, 16384, NVIDIA GeForce RTX 4090\n"
+        output = b"0, 45, 62, 8192, 16384, 120.5, NVIDIA GeForce RTX 4090\n"
         with patch.object(m.subprocess, 'check_output', return_value=output):
             gpu = m.get_linux_gpu()
         self.assertEqual(gpu['modelName'], 'NVIDIA GeForce RTX 4090')
@@ -211,7 +211,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_linux_gpu_unified_memory_and_compute_apps(self):
         # NVIDIA GB10 / Blackwell / Grace unified memory returns [N/A] for device VRAM.
-        smi_gpu = b"96, 70, [N/A], [N/A], NVIDIA GB10\n"
+        smi_gpu = b"0, 96, 70, [N/A], [N/A], 35.2, NVIDIA GB10\n"
         smi_apps = b"4196\n936\n1290\n31066\n"
         def mock_smi(args, **kwargs):
             if any('query-gpu' in a for a in args):
@@ -1979,6 +1979,132 @@ class MacPowerTests(unittest.TestCase):
         after = gpu.value()
         self.assertIsNotNone(before, 'the GPU has an energy counter')
         self.assertGreaterEqual(after, before)
+
+
+class SeveralGraphicsCardsTests(unittest.TestCase):
+    """A host with two graphics cards showed one: the first line `nvidia-smi`
+    printed was taken for the whole machine, under the power of all of them."""
+
+    TWO = (b"0, 10, 38, 1024, 16311, 7.5, NVIDIA GeForce RTX 5060 Ti\n"
+           b"1, 90, 71, 12288, 16311, 151.25, NVIDIA GeForce RTX 5060 Ti\n")
+
+    def gpu(self, output, apps=b""):
+        def smi(args, **kwargs):
+            if any('query-compute-apps' in a for a in args):
+                return apps
+            return output
+        with patch.object(m.subprocess, 'check_output', side_effect=smi):
+            return m.get_linux_gpu()
+
+    def test_every_card_is_listed_with_its_own_figures(self):
+        gpu = self.gpu(self.TWO)
+        self.assertEqual(gpu['devices'], [
+            {'index': 0, 'modelName': 'NVIDIA GeForce RTX 5060 Ti', 'usagePercent': 10.0,
+             'utilizationAvailable': True, 'temperature': 38.0, 'memoryUsed': 1024.0,
+             'memoryTotal': 16311.0, 'powerWatts': 7.5},
+            {'index': 1, 'modelName': 'NVIDIA GeForce RTX 5060 Ti', 'usagePercent': 90.0,
+             'utilizationAvailable': True, 'temperature': 71.0, 'memoryUsed': 12288.0,
+             'memoryTotal': 16311.0, 'powerWatts': 151.25},
+        ])
+
+    def test_the_machine_s_figure_is_made_of_all_cards(self):
+        gpu = self.gpu(self.TWO)
+        self.assertEqual(gpu['modelName'], '2 \u00d7 NVIDIA GeForce RTX 5060 Ti')
+        self.assertEqual(gpu['usagePercent'], 50.0)       # the average load
+        self.assertTrue(gpu['utilizationAvailable'])
+        self.assertEqual(gpu['temperature'], 71.0)        # the hottest card
+        self.assertEqual(gpu['memoryUsed'], 13312.0)
+        self.assertEqual(gpu['memoryTotal'], 32622.0)
+        self.assertEqual(gpu['powerWatts'], 158.75)
+
+    def test_different_cards_are_named_one_by_one(self):
+        gpu = self.gpu(b"0, 5, 40, 100, 24564, 20, NVIDIA GeForce RTX 4090\n"
+                       b"1, 5, 41, 100, 16311, 9, NVIDIA GeForce RTX 5060 Ti\n"
+                       b"2, 5, 42, 100, 16311, 9, NVIDIA GeForce RTX 5060 Ti\n")
+        self.assertEqual(gpu['modelName'],
+                         'NVIDIA GeForce RTX 4090 + 2 \u00d7 NVIDIA GeForce RTX 5060 Ti')
+        self.assertEqual([d['index'] for d in gpu['devices']], [0, 1, 2])
+
+    def test_one_card_is_itself_and_a_list_of_one(self):
+        gpu = self.gpu(b"0, 45, 62, 8192, 16384, 120.5, NVIDIA GeForce RTX 4090\n")
+        self.assertEqual(gpu['modelName'], 'NVIDIA GeForce RTX 4090')
+        self.assertEqual(gpu['usagePercent'], 45.0)
+        self.assertEqual(gpu['powerWatts'], 120.5)
+        self.assertEqual(len(gpu['devices']), 1)
+        self.assertEqual(gpu['devices'][0]['modelName'], 'NVIDIA GeForce RTX 4090')
+
+    def test_a_card_that_reports_no_load_does_not_lower_the_average(self):
+        gpu = self.gpu(b"0, 80, 60, 100, 16311, 90, NVIDIA GeForce RTX 5060 Ti\n"
+                       b"1, [N/A], [N/A], [N/A], [N/A], [N/A], NVIDIA Tesla K80\n")
+        self.assertEqual(gpu['usagePercent'], 80.0)
+        self.assertTrue(gpu['utilizationAvailable'])
+        self.assertEqual(gpu['temperature'], 60.0)
+        self.assertEqual(gpu['powerWatts'], 90.0)
+        silent = gpu['devices'][1]
+        self.assertFalse(silent['utilizationAvailable'])
+        self.assertIsNone(silent['powerWatts'])
+        self.assertEqual(silent['memoryTotal'], 0.0)
+
+    def test_a_line_that_is_not_a_card_is_left_out(self):
+        gpu = self.gpu(b"Unable to determine the device handle for GPU0\n"
+                       b"1, 12, 44, 2048, 16311, 30, NVIDIA GeForce RTX 5060 Ti\n")
+        self.assertEqual(len(gpu['devices']), 1)
+        self.assertEqual(gpu['devices'][0]['index'], 1)
+        self.assertEqual(gpu['modelName'], 'NVIDIA GeForce RTX 5060 Ti')
+
+    def test_no_card_is_an_empty_list(self):
+        with patch.object(m.subprocess, 'check_output', side_effect=FileNotFoundError):
+            gpu = m.get_linux_gpu()
+        self.assertEqual(gpu['devices'], [])
+        self.assertEqual(gpu['modelName'], '')
+        self.assertIsNone(gpu['powerWatts'])
+
+    def test_shared_memory_is_counted_from_the_programs_only_where_no_card_says(self):
+        # A machine whose cards report their own memory is not asked again.
+        asked = []
+
+        def smi(args, **kwargs):
+            asked.append(args)
+            return self.TWO
+        with patch.object(m.subprocess, 'check_output', side_effect=smi):
+            m.get_linux_gpu()
+        self.assertEqual(len(asked), 1)
+        # One that reports none (unified memory) gets the sum of its programs.
+        gpu = self.gpu(b"0, 96, 70, [N/A], [N/A], 35.2, NVIDIA GB10\n", apps=b"4196\n936\n")
+        self.assertEqual(gpu['memoryUsed'], 5132.0)
+        self.assertEqual(gpu['devices'][0]['memoryUsed'], 5132.0)
+
+    def test_the_power_limits_of_all_cards_are_added_up(self):
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(m.subprocess, 'check_output', return_value=b'180.00, 180.00\n180.00, 180.00\n'):
+            self.assertEqual(m.get_gpu_tdp(sys_root=root, db={}), 360.0)
+        # A card without a limit of its own counts with its default.
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(m.subprocess, 'check_output', return_value=b'[N/A], 450.00\n180.00, 180.00\n'):
+            self.assertEqual(m.get_gpu_tdp(sys_root=root, db={}), 630.0)
+
+    def test_cards_known_only_by_name_are_added_up_too(self):
+        names = b'NVIDIA GeForce RTX 4090\nNVIDIA GeForce RTX 3060\n'
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(m.subprocess, 'check_output', side_effect=[
+                    subprocess.CalledProcessError(1, 'nvidia-smi'), names]):
+            self.assertEqual(m.get_gpu_tdp(sys_root=root), 450.0 + 170.0)
+
+    def test_the_terminal_monitor_lists_each_card(self):
+        with patch.object(m.subprocess, 'check_output', return_value=self.TWO):
+            gpu = m.get_linux_gpu()
+        frame = m.render_monitor_frame({'cpu': {'utilization': 5.0}, 'gpu': gpu})
+        text = '\n'.join(frame) if isinstance(frame, list) else frame
+        self.assertIn('GPU 0:', text)
+        self.assertIn('GPU 1:', text)
+        self.assertIn('151.2 W', text)
+        # One card stays the single line it was.
+        with patch.object(m.subprocess, 'check_output',
+                          return_value=b"0, 45, 62, 8192, 16384, 120.5, NVIDIA GeForce RTX 4090\n"):
+            one = m.get_linux_gpu()
+        frame = m.render_monitor_frame({'cpu': {'utilization': 5.0}, 'gpu': one})
+        text = '\n'.join(frame) if isinstance(frame, list) else frame
+        self.assertNotIn('GPU 0:', text)
 
 
 class MacHardwareTests(unittest.TestCase):

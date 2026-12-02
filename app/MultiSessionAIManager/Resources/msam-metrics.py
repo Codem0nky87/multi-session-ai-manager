@@ -15,7 +15,7 @@ import platform
 from pathlib import Path
 from datetime import datetime, timezone
 
-METRICS_VERSION = "2.6.2"
+METRICS_VERSION = "2.7.0"
 
 _mac_network_previous = None
 _mac_cpu_previous = None
@@ -1205,58 +1205,83 @@ def linux_memory(proc_root='/proc'):
 _linux_sampler = None
 
 
-def get_linux_gpu():
+NVIDIA_NOT_REPORTED = ('[N/A]', 'N/A', '[Not Supported]', 'Not Supported', '')
+
+
+def summarize_gpus(devices):
+    """The machine's one GPU figure, made of all its graphics cards: the average
+    load of the cards that report one, the hottest card, memory and power added
+    up. `devices` keeps each card's own figures for the app to list."""
     gpu = {'usagePercent': 0.0, 'modelName': '', 'cores': 0,
            'temperature': 0.0, 'memoryUsed': 0.0, 'memoryTotal': 0.0,
-           'utilizationAvailable': False, 'powerWatts': None}
+           'utilizationAvailable': False, 'powerWatts': None, 'devices': devices}
+    if not devices:
+        return gpu
+    # "2 x Card A + Card B", in the order the cards are numbered.
+    counts = {}
+    for device in devices:
+        counts[device['modelName']] = counts.get(device['modelName'], 0) + 1
+    gpu['modelName'] = ' + '.join(name if count == 1 else f'{count} \u00d7 {name}'
+                                  for name, count in counts.items())
+    loads = [device['usagePercent'] for device in devices if device['utilizationAvailable']]
+    if loads:
+        gpu['usagePercent'] = round(sum(loads) / len(loads), 2)
+        gpu['utilizationAvailable'] = True
+    gpu['temperature'] = max(device['temperature'] for device in devices)
+    gpu['memoryUsed'] = sum(device['memoryUsed'] for device in devices)
+    gpu['memoryTotal'] = sum(device['memoryTotal'] for device in devices)
+    watts = [device['powerWatts'] for device in devices if device['powerWatts'] is not None]
+    if watts:
+        gpu['powerWatts'] = round(sum(watts), 2)
+    return gpu
+
+
+def get_linux_gpu():
+    def number(text):
+        if text in NVIDIA_NOT_REPORTED:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    devices = []
     try:
+        # One line per card. The name comes last: it is the one field that may
+        # hold a comma.
         output = subprocess.check_output([
-            'nvidia-smi', '--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,name',
+            'nvidia-smi',
+            '--query-gpu=index,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,name',
             '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL, timeout=1).decode('utf-8')
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
-        if not lines:
-            return gpu
-        parts = [p.strip() for p in lines[0].split(',', 4)]
-        if len(parts) < 5:
-            return gpu
-
-        def safe_float(v, default=0.0):
-            if v in ('[N/A]', 'N/A', '[Not Supported]', 'Not Supported', ''):
-                return default
-            try:
-                return float(v)
-            except ValueError:
-                return default
-
-        util_str = parts[0]
-        temp_str = parts[1]
-        mem_used_str = parts[2]
-        mem_total_str = parts[3]
-        model_name = parts[4]
-
-        gpu['modelName'] = model_name
-        if util_str not in ('[N/A]', 'N/A', '[Not Supported]', 'Not Supported', ''):
-            gpu['usagePercent'] = safe_float(util_str)
-            gpu['utilizationAvailable'] = True
-
-        gpu['temperature'] = safe_float(temp_str)
-        gpu['memoryUsed'] = safe_float(mem_used_str)
-        gpu['memoryTotal'] = safe_float(mem_total_str)
-
-        # On unified memory systems (e.g. Grace Blackwell GB10), memory.used is [N/A].
-        # Sum allocated compute memory from running processes if memoryUsed is 0.
-        if gpu['memoryUsed'] == 0.0:
-            try:
-                app_out = subprocess.check_output([
-                    'nvidia-smi', '--query-compute-apps=used_gpu_memory',
-                    '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL, timeout=1).decode('utf-8')
-                total_app_mem = sum(safe_float(line.strip()) for line in app_out.splitlines() if line.strip())
-                if total_app_mem > 0:
-                    gpu['memoryUsed'] = total_app_mem
-            except (OSError, subprocess.SubprocessError):
-                pass
+        for line in output.splitlines():
+            parts = [p.strip() for p in line.split(',', 6)]
+            if len(parts) < 7 or not parts[0].isdigit():
+                continue
+            load = number(parts[1])
+            devices.append({
+                'index': int(parts[0]), 'modelName': parts[6],
+                'usagePercent': load or 0.0, 'utilizationAvailable': load is not None,
+                'temperature': number(parts[2]) or 0.0,
+                'memoryUsed': number(parts[3]) or 0.0, 'memoryTotal': number(parts[4]) or 0.0,
+                'powerWatts': number(parts[5])})
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        pass
+        devices = []
+
+    gpu = summarize_gpus(devices)
+    # On unified memory systems (e.g. Grace Blackwell GB10), memory.used is [N/A].
+    # Sum allocated compute memory from running processes if memoryUsed is 0.
+    if devices and gpu['memoryUsed'] == 0.0:
+        try:
+            app_out = subprocess.check_output([
+                'nvidia-smi', '--query-compute-apps=used_gpu_memory',
+                '--format=csv,noheader,nounits'], stderr=subprocess.DEVNULL, timeout=1).decode('utf-8')
+            total_app_mem = sum(number(line.strip()) or 0.0 for line in app_out.splitlines() if line.strip())
+            if total_app_mem > 0:
+                gpu['memoryUsed'] = total_app_mem
+                if len(devices) == 1:
+                    devices[0]['memoryUsed'] = total_app_mem
+        except (OSError, subprocess.SubprocessError):
+            pass
     return gpu
 
 
@@ -2231,10 +2256,10 @@ def get_gpu_tdp(sys_root="/sys", gpu_name=None, model_name=None, db=None) -> flo
             ['nvidia-smi', '--query-gpu=power.limit,power.default_limit', '--format=csv,nounits,noheader'],
             stderr=subprocess.DEVNULL, timeout=1
         ).decode('utf-8')
+        # One line per card: its limit, or its default where it has none set.
+        # The cards draw from one supply, so their limits are added up.
+        limits = []
         for line in out.splitlines():
-            line = line.strip()
-            if not line:
-                continue
             for part in line.split(','):
                 part = part.strip()
                 if not part or part in ('[N/A]', 'N/A', '[Not Supported]', 'Not Supported'):
@@ -2242,9 +2267,12 @@ def get_gpu_tdp(sys_root="/sys", gpu_name=None, model_name=None, db=None) -> flo
                 try:
                     val = float(part)
                     if val > 0 and math.isfinite(val):
-                        return round(val, 2)
+                        limits.append(val)
+                        break
                 except ValueError:
                     pass
+        if limits:
+            return round(sum(limits), 2)
     except (subprocess.SubprocessError, OSError, ValueError):
         pass
 
@@ -2274,15 +2302,17 @@ def get_gpu_tdp(sys_root="/sys", gpu_name=None, model_name=None, db=None) -> flo
             ['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
             stderr=subprocess.DEVNULL, timeout=1
         ).decode('utf-8')
+        known = []
         for line in out.splitlines():
             line = line.strip()
             if line and line not in ('[N/A]', 'N/A', '[Not Supported]', 'Not Supported'):
                 matched = match_gpu_db(line, db=db)
+                if matched is None:
+                    matched = match_gpu_tdp_model(line)
                 if matched is not None:
-                    return matched
-                matched = match_gpu_tdp_model(line)
-                if matched is not None:
-                    return matched
+                    known.append(matched)
+        if known:
+            return round(sum(known), 2)
     except (subprocess.SubprocessError, OSError):
         pass
 
@@ -3271,6 +3301,23 @@ def render_monitor_frame(metrics: dict, agents_data=None, term_width: int = 80, 
         lines.append(f"  {BOLD}GPU:{RESET}     {g_bar}    N/A | {g_watts_str} | {g_temp_str}")
     else:
         lines.append(f"  {BOLD}GPU:{RESET}     N/A")
+
+    cards = gpu.get("devices") or []
+    if len(cards) > 1:
+        for card in cards:
+            if card.get("utilizationAvailable"):
+                load = float(card.get("usagePercent") or 0.0)
+                color = GREEN if load < 70 else (YELLOW if load < 85 else RED)
+                bar, load_str = f"{color}{_render_bar(load, 10)}{RESET}", f"{load:5.1f}%"
+            else:
+                bar, load_str = _render_bar(None, 10), "  N/A"
+            watts = card.get("powerWatts")
+            temp = card.get("temperature")
+            watts_str = f"{float(watts):5.1f} W" if watts is not None else "    N/A"
+            temp_str = f"{float(temp):4.1f} °C" if temp else "   N/A"
+            label = f"GPU {card.get('index', '?')}:"
+            lines.append(f"  {DIM}{label:<8}{RESET} {bar}  {load_str} | {watts_str} | {temp_str}"
+                         f" | {card.get('modelName', '')}")
 
     # Memory
     mem = metrics.get("memory") or {}

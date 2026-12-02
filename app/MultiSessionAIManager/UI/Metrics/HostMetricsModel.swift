@@ -236,6 +236,73 @@ struct MemoryMetrics: Decodable {
     var topProcesses: [MemoryProcessStat]?
 }
 
+/// One graphics card of a host. The host lists every card it has, and
+/// `GPUMetrics` itself is the machine's figure made of them all.
+struct GPUDevice: Decodable, Equatable {
+    /// The card's number on its host, as in "GPU 0".
+    var index: Int = 0
+    var modelName: String = ""
+    var usagePercent: Double = 0.0
+    var utilizationAvailable: Bool = false
+    var temperature: Double = 0.0
+    /// MiB, like `GPUMetrics.memoryUsed`.
+    var memoryUsed: Double = 0.0
+    var memoryTotal: Double = 0.0
+    var powerWatts: Double?
+
+    init(index: Int = 0, modelName: String = "", usagePercent: Double = 0.0,
+         utilizationAvailable: Bool = false, temperature: Double = 0.0,
+         memoryUsed: Double = 0.0, memoryTotal: Double = 0.0, powerWatts: Double? = nil) {
+        self.index = index
+        self.modelName = modelName
+        self.usagePercent = usagePercent
+        self.utilizationAvailable = utilizationAvailable
+        self.temperature = temperature
+        self.memoryUsed = memoryUsed
+        self.memoryTotal = memoryTotal
+        self.powerWatts = powerWatts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case index, modelName, usagePercent, utilizationAvailable, temperature
+        case memoryUsed, memoryTotal, powerWatts
+    }
+
+    /// A figure a card does not give is left at its default: one odd card must
+    /// not cost the host its whole reading.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = (try? container.decodeIfPresent(Int.self, forKey: .index)) ?? 0
+        modelName = (try? container.decodeIfPresent(String.self, forKey: .modelName)) ?? ""
+        usagePercent = (try? container.decodeIfPresent(Double.self, forKey: .usagePercent)) ?? 0.0
+        utilizationAvailable = (try? container.decodeIfPresent(Bool.self, forKey: .utilizationAvailable)) ?? false
+        temperature = (try? container.decodeIfPresent(Double.self, forKey: .temperature)) ?? 0.0
+        memoryUsed = (try? container.decodeIfPresent(Double.self, forKey: .memoryUsed)) ?? 0.0
+        memoryTotal = (try? container.decodeIfPresent(Double.self, forKey: .memoryTotal)) ?? 0.0
+        powerWatts = try? container.decodeIfPresent(Double.self, forKey: .powerWatts)
+    }
+
+    var formattedLoad: String {
+        utilizationAvailable ? CPUMetrics.formatPercent(usagePercent) : "—"
+    }
+
+    var formattedTemperature: String {
+        temperature.isFinite && temperature > 0 ? String(format: "%.0f°C", temperature) : "—"
+    }
+
+    var formattedPower: String {
+        PowerMetrics.formatWatts(powerWatts)
+    }
+
+    /// "1.0 / 15.9 GiB"; a card that gives no size shows what is in use.
+    var formattedMemory: String {
+        if memoryTotal > 0 {
+            return String(format: "%.1f / %.1f GiB", memoryUsed / 1024, memoryTotal / 1024)
+        }
+        return memoryUsed > 0 ? String(format: "%.0f MiB", memoryUsed) : "—"
+    }
+}
+
 struct GPUMetrics: Decodable {
     var usagePercent: Double = 0.0
     var modelName: String = ""
@@ -245,8 +312,19 @@ struct GPUMetrics: Decodable {
     var memoryTotal: Double = 0.0
     var utilizationAvailable: Bool?
     var powerWatts: Double?
+    /// Every card of the host, from a host service that lists them. With more
+    /// than one, the figures above are the machine's: the average load, the
+    /// hottest card, memory and power added up.
+    var devices: [GPUDevice]?
 
     var hasUtilization: Bool { utilizationAvailable ?? !modelName.isEmpty }
+
+    /// The cards to list one by one: none for a host with a single card, whose
+    /// figures above are that card's own.
+    var cards: [GPUDevice] {
+        guard let devices, devices.count > 1 else { return [] }
+        return devices
+    }
 
     var formattedPower: String? {
         guard let powerWatts, powerWatts.isFinite, powerWatts >= 0 else { return nil }
@@ -458,6 +536,7 @@ final class HostMetricsModel {
             gpu.memoryTotal = newGpu.memoryTotal
             gpu.utilizationAvailable = newGpu.utilizationAvailable
             gpu.powerWatts = newGpu.powerWatts
+            gpu.devices = newGpu.devices
             if newGpu.hasUtilization {
                 gpuHistory = history(gpuHistory, appending: newGpu.usagePercent)
             } else {
