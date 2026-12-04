@@ -118,9 +118,13 @@ import Testing
         }
 
         /// True when the proxy has closed the connection.
+        /// The proxy has ended the connection: nothing more comes, or the
+        /// connection was reset because this side wrote to it after the proxy
+        /// had closed it. Which of the two a client sees is a matter of timing.
         var isClosedByProxy: Bool {
             var byte: UInt8 = 0
-            return Darwin.read(fd, &byte, 1) == 0
+            let count = Darwin.read(fd, &byte, 1)
+            return count == 0 || (count < 0 && errno == ECONNRESET)
         }
 
         /// Greeting and login, as the In App browser does them.

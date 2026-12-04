@@ -424,6 +424,25 @@ private key. Do not revoke another machine's certificate to make room without
 checking which builds use it. Confirm the restored identity with
 `security find-identity -v -p codesigning`.
 
+The lanes take the certificate and its key from two files in
+`app/MultiSessionAIManager/`, both gitignored: `73GT6G2NZA.cer` and
+`73GT6G2NZA.p12` (the private key, as an unencrypted PEM file despite its
+name). With those in place nothing has to be imported by hand, and the login
+keychain, which a build started over SSH cannot unlock, is not needed. Each
+build puts the pair into a keychain of its own under `/private/tmp`, searches
+it and makes it the default keychain while it signs, and afterwards gives the
+default back to the login keychain, restores the search list and deletes it,
+also when the build fails or is interrupted. One build at a time: a second one
+is refused while the first holds the signing keychain.
+`ruby tests/test_testflight_keychain.rb` runs the lane against a mocked
+`security` and checks that restoring.
+
+Moving the builds to another Mac is therefore: Xcode with the Metal Toolchain
+and an iOS simulator runtime, `brew install fastlane xcodegen`, a clone of this
+repository, `~/.appstoreconnect` (the `env` file and the `.p8`), and the two
+files above. To retire a Mac, delete those again, together with its clone,
+whose `build/` folder holds signed IPAs and the provisioning profile.
+
 The current distribution certificate chains through Apple's WWDR G3
 intermediate certificate. If the certificate and private key are imported but
 no valid identity is found on a fresh Mac, install that intermediate from
