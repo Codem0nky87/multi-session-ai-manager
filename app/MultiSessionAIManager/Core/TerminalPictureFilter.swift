@@ -34,14 +34,17 @@ struct TerminalPictureFilter {
     /// The start of the current command's control data, enough to read its action.
     private var control: [UInt8] = []
     private var controlEnded = false
+    /// How long the current command is so far, between `ESC _ G` and its end.
+    private var commandLength = 0
 
-    /// `bytes` without picture commands, and whether one of the removed commands
-    /// draws something: sends or places a picture. A program only asking whether
-    /// pictures are supported does not draw.
-    mutating func strip(_ bytes: [UInt8]) -> (bytes: [UInt8], drew: Bool) {
+    /// `bytes` without picture commands, and how many bytes the removed commands
+    /// that draw something came to: those that send or place a picture, counted
+    /// when each one ends. A program only asking whether pictures are supported
+    /// does not draw, and neither does a command that never reached its end.
+    mutating func strip(_ bytes: [UInt8]) -> (bytes: [UInt8], drawn: Int) {
         var kept: [UInt8] = []
         kept.reserveCapacity(bytes.count)
-        var drew = false
+        var drawn = 0
         var index = 0
         while index < bytes.count {
             let byte = bytes[index]
@@ -73,6 +76,7 @@ struct TerminalPictureFilter {
                     state = .picture
                     control.removeAll(keepingCapacity: true)
                     controlEnded = false
+                    commandLength = 0
                     index += 1
                 } else {
                     // Some other application string: not ours to touch.
@@ -86,17 +90,20 @@ struct TerminalPictureFilter {
                 } else if byte == 0x18 || byte == 0x1a {
                     // CAN and SUB abandon a string without ending it.
                     state = .text
-                } else if !controlEnded {
-                    if byte == 0x3b {           // ;
-                        controlEnded = true
-                    } else if control.count < 96 {
-                        control.append(byte)
+                } else {
+                    commandLength += 1
+                    if !controlEnded {
+                        if byte == 0x3b {       // ;
+                            controlEnded = true
+                        } else if control.count < 96 {
+                            control.append(byte)
+                        }
                     }
                 }
                 index += 1
             case .pictureEscape:
                 if byte == 0x5c {               // \
-                    if Self.draws(control) { drew = true }
+                    if Self.draws(control) { drawn += commandLength }
                     state = .text
                     index += 1
                 } else {
@@ -105,7 +112,7 @@ struct TerminalPictureFilter {
                 }
             }
         }
-        return (kept, drew)
+        return (kept, drawn)
     }
 
     /// Whether a command with this control data sends or places a picture. The

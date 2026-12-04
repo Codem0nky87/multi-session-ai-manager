@@ -261,7 +261,28 @@ final class TestTerminalFrameClock: TerminalFrameClock {
 
     // MARK: - Pictures
 
-    private static let frame = "\u{1b}_Ga=t,t=d,f=24,s=2,v=1,i=7,q=2,m=0;AAAAAAAA\u{1b}\\\u{1b}_Ga=p,i=7,p=1,c=2,r=1,q=2\u{1b}\\"
+    /// A picture of about `bytes` bytes, sent as programs send one: in pieces of
+    /// 4096, then placed.
+    private static func picture(bytes: Int, id: Int = 7) -> String {
+        var commands = ""
+        var left = bytes
+        var first = true
+        while left > 0 {
+            let piece = min(4096, left)
+            left -= piece
+            let control = (first ? "a=t,t=d,f=24,s=320,v=200,i=\(id),q=2," : "") + "m=\(left > 0 ? 1 : 0)"
+            commands += "\u{1b}_G\(control);" + String(repeating: "A", count: piece) + "\u{1b}\\"
+            first = false
+        }
+        return commands + "\u{1b}_Ga=p,i=\(id),p=1,c=35,r=10,q=2\u{1b}\\"
+    }
+
+    /// What a program that shows a page or a photo sends: far more than a thumbnail.
+    private static let frame = picture(bytes: 256 * 1024)
+    /// What Codex 0.172 sends once for a picture attached to its prompt, when the
+    /// terminal has said it shows pictures: a thumbnail six cells wide.
+    private static let thumbnail = "\u{1b}_Ga=T,t=d,f=100,c=6,r=3,q=2,i=49408,m=0,C=1;"
+        + String(repeating: "A", count: 3517) + "\u{1b}\\"
 
     private func eventually(_ what: String, _ condition: () -> Bool) async {
         let deadline = ContinuousClock.now + .seconds(3)
@@ -290,6 +311,16 @@ final class TestTerminalFrameClock: TerminalFrameClock {
         #expect(!e.isRefusingPictures, "Asking is not drawing")
     }
 
+    @Test func oneLargePictureIsAnnouncedToo() {
+        // A photo shown once with an image viewer: nothing appears where it
+        // should be, and the tab says why.
+        let clock = TestTerminalFrameClock()
+        let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
+        e.feed(Data(Self.picture(bytes: 100 * 1024).utf8))
+        e.tick()
+        #expect(e.isRefusingPictures)
+    }
+
     @Test func picturesAreKeptFromTheScreenAndTheTabSaysTheyAreNotSupported() {
         let clock = TestTerminalFrameClock()
         let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
@@ -300,6 +331,85 @@ final class TestTerminalFrameClock: TerminalFrameClock {
 
         #expect(e.isRefusingPictures)
         #expect(e.lines.first?.plainText.hasPrefix("beforeafter") == true)
+    }
+
+    @Test func aThumbnailIsNotWorthANotice() {
+        // On a host whose Herdr allows pictures, Codex draws a thumbnail of every
+        // attached screenshot. The tab said "Pictures are not supported" and
+        // advised quitting the program, each time a picture was uploaded.
+        let clock = TestTerminalFrameClock()
+        let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
+        e.setVisibility(true, for: TerminalVisibilityOwner())
+
+        e.feed(Data("before\(Self.thumbnail)after".utf8))
+        e.tick()
+
+        #expect(!e.isRefusingPictures)
+        // It is kept from the screen all the same.
+        #expect(e.lines.first?.plainText.hasPrefix("beforeafter") == true)
+
+        // Several pictures attached one after the other are still thumbnails.
+        for _ in 0..<5 {
+            e.feed(Data(Self.thumbnail.utf8))
+            e.tick()
+        }
+        #expect(!e.isRefusingPictures)
+    }
+
+    @Test func picturesThatKeepComingAreAnnouncedHoweverSmallEachIs() {
+        // A program that redraws a small picture over and over is a stream.
+        let clock = TestTerminalFrameClock()
+        let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
+        var fed = 0
+        while !e.isRefusingPictures && fed < 200 {
+            e.feed(Data(Self.thumbnail.utf8))
+            e.tick()
+            fed += 1
+        }
+        #expect(e.isRefusingPictures)
+        // The allowance is counted in what arrives, not in pictures.
+        #expect(fed == e.pictureQuietBytes / Self.thumbnail.utf8.count + 1, "announced after \(fed) thumbnails")
+    }
+
+    @Test func thumbnailsFarApartNeverAddUp() async {
+        let clock = TestTerminalFrameClock()
+        let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
+        e.pictureQuietBytes = 5_000        // room for one thumbnail, not for two
+        e.pictureWindow = .milliseconds(60)
+
+        e.feed(Data(Self.thumbnail.utf8))
+        e.tick()
+        try? await Task.sleep(for: .milliseconds(150))
+        e.feed(Data(Self.thumbnail.utf8))
+        e.tick()
+        #expect(!e.isRefusingPictures, "Two attachments a while apart are two thumbnails")
+
+        // Two inside the window are more than the allowance.
+        e.feed(Data(Self.thumbnail.utf8))
+        e.tick()
+        #expect(e.isRefusingPictures)
+    }
+
+    @Test func aStreamThatEndedDoesNotCountAgainstTheThumbnailThatFollows() async {
+        // The notice leaves a few seconds after a stream ends. A screenshot
+        // attached right then is still only a thumbnail.
+        let clock = TestTerminalFrameClock()
+        let e = TerminalEmulator(cols: 20, rows: 5, frameClock: clock)
+        e.pictureNoticeLinger = .milliseconds(60)
+        #expect(e.pictureWindow > .seconds(1), "the count reaches back well past the linger")
+
+        e.feed(Data(Self.frame.utf8))
+        e.tick()
+        #expect(e.isRefusingPictures)
+        // While the notice is up, a thumbnail is part of what is being drawn.
+        e.feed(Data(Self.thumbnail.utf8))
+        e.tick()
+        #expect(e.isRefusingPictures)
+
+        await eventually("the notice to leave") { !e.isRefusingPictures }
+        e.feed(Data(Self.thumbnail.utf8))
+        e.tick()
+        #expect(!e.isRefusingPictures)
     }
 
     @Test func theNoticeLeavesOnceThePicturesStop() async {

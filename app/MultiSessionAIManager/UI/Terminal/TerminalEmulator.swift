@@ -224,12 +224,22 @@ final class TerminalEmulator {
     /// can append without violating actor isolation.
     @ObservationIgnored private let inbound = InboundBuffer()
 
-    /// True while a program on the host is drawing pictures. This terminal shows
-    /// none, so the tab says that instead of leaving an empty pane unexplained.
+    /// True while a program on the host is drawing more than thumbnails. This
+    /// terminal shows no pictures, so the tab says that instead of leaving an
+    /// empty pane unexplained.
     private(set) var isRefusingPictures = false
-    /// How long after the last picture the notice stays up.
+    /// How long after the last such picture the notice stays up.
     @ObservationIgnored var pictureNoticeLinger: Duration = .seconds(4)
+    /// How much picture data may arrive within `pictureWindow` without a word.
+    /// An agent's thumbnail of an attached screenshot is a few kilobytes (Codex:
+    /// 3.5), nobody misses it and it loads no connection. A page, a photo or a
+    /// program that keeps redrawing is past this at once.
+    @ObservationIgnored var pictureQuietBytes = 64 * 1024
+    @ObservationIgnored var pictureWindow: Duration = .seconds(5)
     @ObservationIgnored private var pictureFilter = TerminalPictureFilter()
+    /// What was drawn within the window, oldest first.
+    @ObservationIgnored private var recentPictures: [(at: ContinuousClock.Instant, bytes: Int)] = []
+    /// When the pictures were last more than the quiet allowance.
     @ObservationIgnored private var lastPictureAt: ContinuousClock.Instant?
     @ObservationIgnored private var pictureNoticeDismissed = false
     @ObservationIgnored private var pictureNoticeTask: Task<Void, Never>?
@@ -303,7 +313,7 @@ final class TerminalEmulator {
         // Pictures never reach the core: it would say it supports them, and
         // decode and keep every one, for a screen that shows none.
         let output = pictureFilter.strip(pending)
-        if output.drew { picturesArrived() }
+        if output.drawn > 0 { picturesArrived(bytes: output.drawn) }
         if !output.bytes.isEmpty {
             terminal.feed(byteArray: output.bytes)
         }
@@ -311,8 +321,12 @@ final class TerminalEmulator {
 
     // MARK: - Pictures
 
-    private func picturesArrived() {
-        lastPictureAt = .now
+    private func picturesArrived(bytes: Int) {
+        let now = ContinuousClock.now
+        recentPictures.append((now, bytes))
+        recentPictures.removeAll { now - $0.at > pictureWindow }
+        guard recentPictures.reduce(0, { $0 + $1.bytes }) > pictureQuietBytes else { return }
+        lastPictureAt = now
         if !pictureNoticeDismissed, !isRefusingPictures {
             isRefusingPictures = true
         }
@@ -337,6 +351,8 @@ final class TerminalEmulator {
         pictureNoticeDismissed = false
         lastPictureAt = nil
         pictureNoticeTask = nil
+        // What ended does not count against the thumbnail that follows it.
+        recentPictures.removeAll()
     }
 
     /// Hides the notice for as long as the program keeps drawing. The next

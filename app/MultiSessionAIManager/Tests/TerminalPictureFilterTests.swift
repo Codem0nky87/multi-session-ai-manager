@@ -20,7 +20,7 @@ import Testing
         for piece in pieces {
             let result = filter.strip(Array(piece.utf8))
             kept += result.bytes
-            drew = drew || result.drew
+            drew = drew || result.drawn > 0
         }
         return (String(decoding: kept, as: UTF8.self), drew)
     }
@@ -45,13 +45,35 @@ import Testing
         let whole = strip([output])
         #expect(whole.text == "a\(Self.esc)[2Jb\(Self.esc)_Xother\(Self.esc)\\c\(Self.esc)[H")
         let bytes = Array(output.utf8)
+        // Two frames of four commands each; a command counts without its five framing bytes.
+        var inOnePiece = TerminalPictureFilter()
+        let drawn = inOnePiece.strip(bytes).drawn
+        #expect(drawn == 2 * (Self.frame.utf8.count - 4 * 5))
         for cut in 1..<bytes.count {
             var filter = TerminalPictureFilter()
             let first = filter.strip(Array(bytes[..<cut]))
             let second = filter.strip(Array(bytes[cut...]))
             #expect(first.bytes + second.bytes == Array(whole.text.utf8), "cut at \(cut)")
-            #expect(first.drew || second.drew, "cut at \(cut)")
+            #expect(first.drawn + second.drawn == drawn, "cut at \(cut)")
         }
+    }
+
+    @Test func theSizeOfWhatWasDrawnIsCounted() {
+        // What comes between the opening `ESC _ G` and the closing `ESC \`: the
+        // tab warns about pictures by how much of them arrives, not by one arriving.
+        var filter = TerminalPictureFilter()
+        let thumbnail = "\(Self.esc)_Ga=T,t=d,f=100,c=6,r=3,q=2,i=49408,m=0,C=1;" + String(repeating: "A", count: 3517) + "\(Self.esc)\\"
+        #expect(filter.strip(Array("text \(thumbnail) more".utf8)).drawn == thumbnail.utf8.count - 5)
+
+        // A picture sent in several commands counts with all of them, each when it ends.
+        let first = filter.strip(Array("\(Self.esc)_Ga=t,f=24,m=1;AAAA\(Self.esc)\\\(Self.esc)_Gm=0;BB".utf8))
+        #expect(first.drawn == "a=t,f=24,m=1;AAAA".utf8.count)
+        #expect(filter.strip(Array("BB\(Self.esc)\\".utf8)).drawn == "m=0;BBBB".utf8.count)
+
+        // Asking and deleting draw nothing, however long the command.
+        #expect(filter.strip(Array("\(Self.query)\(Self.esc)_Ga=d,d=I,i=7,q=2\(Self.esc)\\".utf8)).drawn == 0)
+        // Nor does a picture that was cut off or cancelled before its end.
+        #expect(filter.strip(Array("\(Self.esc)_Ga=t,f=24;AAAA\(Self.esc)[31m\(Self.esc)_Ga=t,f=24;AAAA\u{18}".utf8)).drawn == 0)
     }
 
     @Test func otherApplicationStringsAreNotPictures() {

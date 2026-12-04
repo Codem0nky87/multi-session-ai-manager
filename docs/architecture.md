@@ -369,15 +369,22 @@ none of them. So `TerminalPictureFilter` removes picture commands
 (`ESC _ G … ESC \`) from a host's output before the core sees it. The core then
 has no question to answer, and nothing to decode.
 
-When a command that draws arrives, `TerminalEmulator.isRefusingPictures` turns
-on and the tab shows **Pictures are not supported**, until a few seconds after
-the last one or until dismissed. A program that only asks is not announced.
+When more than a thumbnail's worth of pictures arrives, more than 64 KB of
+commands that draw within five seconds, `TerminalEmulator.isRefusingPictures`
+turns on and the tab shows **Pictures are not supported**, until a few seconds
+after the pictures have fallen back under that or until dismissed. A program
+that only asks is not announced. Neither is the thumbnail an agent draws of an
+attached screenshot: Codex 0.172 sends one of about 3.5 KB per attachment and
+nothing while its prompt is typed in, which nobody misses and no connection
+feels. The filter counts what it removes for this (`strip` returns `drawn`).
 
 The filter cannot stop the pictures from being sent. Under Herdr the app is
-never asked: Herdr tells every program in a pane that pictures work (measured
-on 0.9.5) and forwards them to each attached client as whole uncompressed
-frames, about 3.8 MB each for a full pane and 14 MB/s from a browser running in
-one. Over a slow link that stream alone freezes the session. Only Herdr can
+never asked: a Herdr whose config allows pictures (`kitty_graphics = true`
+under `[terminal]`, or the older `[experimental]`) tells every program in a
+pane that pictures work (measured on 0.9.5) and forwards them to each attached
+client as whole uncompressed frames, about 3.8 MB each for a full pane and
+14 MB/s from a browser running in one. Over a slow link that stream alone
+freezes the session. Only Herdr can
 stop it, with `kitty_graphics = false` under `[terminal]` in the host's Herdr
 config: clients that attach afterwards get no pictures, and once Herdr has
 restarted, programs are told there are none. For the same reason the plugin
