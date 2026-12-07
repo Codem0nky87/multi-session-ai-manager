@@ -104,3 +104,8 @@ ipad/MultiSessionAIManager/fastlane/test_output/
 **/*.cer
 **/*.certSigningRequest
 **/*.p12
+
+# Personal agent overrides (agents-sync)
+CLAUDE.local.md
+AGENTS.local.md
+.claude/settings.local.json
