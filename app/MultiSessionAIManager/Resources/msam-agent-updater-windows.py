@@ -150,6 +150,14 @@ def expected(agent, target):
     return kind in aliases and native.get('value') == target['conversation']
 
 
+def state_of(agent):
+    return agent.get('agent_status', agent.get('status', agent.get('state')))
+
+
+def waiting_message(state):
+    return 'working' if state == 'working' else 'attention_' + str(state)
+
+
 def resume_arguments(tool, conversation):
     resume = 'resume' if tool == 'codex' else '--conversation' if tool == 'antigravity' else '--resume'
     args = [resume, conversation]
@@ -166,9 +174,9 @@ def roll(target, batch):
         return
     agent, pid = snapshot(target)
     if target['phase'] == 'pending':
-        state = agent.get('agent_status', agent.get('status', agent.get('state'))) if agent else 'unknown'
+        state = state_of(agent) if agent else 'unknown'
         if state not in ('idle', 'done'):
-            target['message'] = 'working' if state == 'working' else 'attention_' + str(state)
+            target['message'] = waiting_message(state)
             return
         if not expected(agent, target) or not pid or pid != target['pid']:
             target.update(phase='failed', message='identity_changed')
@@ -184,7 +192,7 @@ def roll(target, batch):
             target['tool'] == 'claude'
             and target['exitAttempts'] >= 1
             and agent is not None
-            and agent.get('agent_status', agent.get('status', agent.get('state'))) in ('idle', 'done')
+            and state_of(agent) in ('idle', 'done')
             and agent.get('revision') not in (None, target.get('revision'))
         )
         if agent and pid and (pid != target['pid'] or restarted_in_place):
@@ -192,6 +200,14 @@ def roll(target, batch):
         if agent:
             if not pid:
                 target.update(phase='failed', message='process_unavailable'); return
+            # An agent acts on what is typed only while it is idle or done. In
+            # the middle of a turn it queues the text and runs it when the turn
+            # ends; showing a question, it takes the text for an answer. A
+            # queued /exit used to fire after this worker had given up on the
+            # pane, so the conversation closed and nobody resumed it. Waiting
+            # costs no attempt.
+            if state_of(agent) not in ('idle', 'done'):
+                target['message'] = waiting_message(state_of(agent)); return
             if target['exitAttempts'] >= 3:
                 target.update(phase='failed', message='exit_attempts_exhausted'); return
             target['exitAttempts'] += 1
@@ -203,7 +219,7 @@ def roll(target, batch):
                 in_place = (
                     fresh is not None
                     and expected(fresh, target)
-                    and fresh.get('agent_status', fresh.get('status', fresh.get('state'))) in ('idle', 'done')
+                    and state_of(fresh) in ('idle', 'done')
                     and fresh.get('revision') not in (None, target.get('revision'))
                 )
                 if fresh and expected(fresh, target) and new_pid and (new_pid != target['pid'] or in_place):
@@ -283,7 +299,9 @@ def status_output():
     counts = [len(batch['targets']), 0, 0, 0, 0, 0]
     for i, target in enumerate(batch['targets'], 1):
         phase, message = target['phase'], target['message'].replace('\t', ' ').replace('\n', ' ')
-        counts[1 if phase == 'restored' else 5 if phase == 'failed' else 4 if phase in ('exited', 'exiting') else 2 if message == 'working' else 3] += 1
+        # A target held up by its agent is counted as that, not as a retry.
+        held = 2 if message == 'working' else 3 if message.startswith('attention_') or phase == 'pending' else None
+        counts[1 if phase == 'restored' else 5 if phase == 'failed' else held or 4] += 1
         print(f'TARGET\t{i}\t{phase}\t{target["attempts"]}\t{message}')
     print('COUNTS\t' + '\t'.join(map(str, counts)) + '\nEND')
 

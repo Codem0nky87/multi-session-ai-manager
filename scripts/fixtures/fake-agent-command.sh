@@ -139,9 +139,23 @@ case "$name" in
       "agent prompt")
         pane=${3:?}; key=$(agent_key "$pane")
         prompt_cmd=${4:-}
+        # An agent in the middle of a turn, or showing a question, does not act
+        # on what is typed: it keeps it for later. Nothing changes now.
+        case "$(cat "$data/$key.status" 2>/dev/null || :)" in
+          working|blocked|unknown|error)
+            printf '%s\n' "$prompt_cmd" >> "$data/$key.queued"
+            exit 0
+            ;;
+        esac
         case "$prompt_cmd" in
           /restart)
             [ "$(cat "$data/$key.kind")" = claude ] || exit 1
+            if [ "${MSAM_FAKE_RESTART_MODE:-execve}" = busy ]; then
+              # A turn began as the command arrived, so it was queued.
+              printf 'working\n' > "$data/$key.status"
+              printf '%s\n' "$prompt_cmd" >> "$data/$key.queued"
+              exit 0
+            fi
             if [ "$(cat "$data/restore-failures")" -gt 0 ] || [ "${MSAM_FAKE_RESTART_MODE:-execve}" = refuse ]; then
               exit 0
             fi

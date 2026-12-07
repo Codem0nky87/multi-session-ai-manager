@@ -899,6 +899,43 @@ class WindowsUpdaterTests(unittest.TestCase):
             command.assert_not_called()
         self.assertEqual(target['phase'], 'failed')
 
+    def test_agent_that_turned_busy_after_the_first_command_gets_no_more_input(self):
+        # What is typed into a busy agent is queued and runs when its turn ends.
+        # A queued /exit fired after the worker had given up on the pane.
+        batch = self.worker.request(self.text, self.batch)
+        target = batch['targets'][0]
+        target.update(phase='exiting', exitAttempts=1)
+        agent = {'agent_status': 'working', 'agent_session': {'agent': 'codex', 'value': 'conversation'}}
+        with patch.object(self.worker, 'snapshot', return_value=(agent, '42')), patch.object(self.worker, 'save'), \
+                patch.object(self.worker, 'command') as command:
+            for _ in range(4):
+                self.worker.roll(target, batch)
+            self.assertEqual((target['phase'], target['message'], target['exitAttempts']), ('exiting', 'working', 1))
+            agent['agent_status'] = 'blocked'
+            self.worker.roll(target, batch)
+            self.assertEqual((target['phase'], target['message'], target['exitAttempts']),
+                             ('exiting', 'attention_blocked', 1))
+            command.assert_not_called()
+            agent['agent_status'] = 'idle'
+            self.worker.roll(target, batch)
+            self.assertEqual(command.call_args.args[0][1:], ['agent', 'prompt', '%1', '/exit'])
+            self.assertEqual(command.call_count, 1)
+        self.assertEqual(target['exitAttempts'], 2)
+
+    def test_status_counts_a_target_held_up_by_its_agent_as_that(self):
+        batch = self.worker.request(self.text, self.batch)
+        batch['targets'][0].update(phase='exiting', message='working')
+        printed = []
+        with patch.object(self.worker, 'current', return_value=batch), \
+                patch('builtins.print', side_effect=lambda *args, **kwargs: printed.append(args[0])):
+            self.worker.status_output()
+            batch['targets'][0]['message'] = 'attention_blocked'
+            self.worker.status_output()
+            batch['targets'][0]['message'] = 'waiting_for_exit'
+            self.worker.status_output()
+        counts = [line for text in printed for line in text.split('\n') if line.startswith('COUNTS')]
+        self.assertEqual(counts, ['COUNTS\t1\t0\t1\t0\t0\t0', 'COUNTS\t1\t0\t0\t1\t0\t0', 'COUNTS\t1\t0\t0\t0\t1\t0'])
+
     def test_unknown_agent_state_does_not_trigger_a_restore(self):
         target = self.worker.request(self.text, self.batch)['targets'][0]
         with patch.object(self.worker, 'command', side_effect=subprocess.TimeoutExpired('herdr', 30)):

@@ -219,6 +219,59 @@ assert_contains "$log" "--kind claude"
 assert_contains "$log" "--resume claude-1"
 unset MSAM_FAKE_RESTART_MODE
 
+# A turn that begins as the first command arrives leaves that command queued in
+# the agent. Anything typed after it would be queued behind it and run when the
+# turn ends, by which time the worker had given up: the conversation closed and
+# nobody resumed it. So a busy agent is typed into no further, and waiting for
+# it spends no attempt.
+new_host
+export MSAM_FAKE_RESTART_MODE=busy
+seed_agent %1 idle claude claude-1 101
+seed_agent %2 working codex codex-2 102
+seed_agent %3 working agy agy-3 103
+batch=10000000-0000-4000-8000-000000000015
+write_request "$batch" "-"
+submit_and_run "$batch"
+for _pass in 1 2 3 4; do "$UPDATER" run-once >/dev/null; done
+log=$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")
+assert_contains "$log" "agent prompt %1 /restart"
+assert_not_contains "$log" "agent prompt %1 /exit"
+assert_eq "$(cat "$MSAM_UPDATER_TEST_DATA/1.queued")" "/restart"
+status=$("$UPDATER" status)
+assert_contains "$status" "$(printf 'TARGET\t1\texiting\t0\tworking\t')"
+assert_contains "$status" "$(printf 'COUNTS\t3\t0\t3\t0\t0\t0')"
+# The turn ends, the agent runs the /restart it kept, and the roll finishes.
+unset MSAM_FAKE_RESTART_MODE
+printf 'idle\n' > "$MSAM_UPDATER_TEST_DATA/1.status"
+printf '2\n' > "$MSAM_UPDATER_TEST_DATA/1.revision"
+"$UPDATER" run-once >/dev/null
+assert_contains "$("$UPDATER" status)" "$(printf 'TARGET\t1\trestored\t')"
+
+# The same while an agent that has not gone yet shows a question: an /exit
+# typed then would answer the question. It is asked again only once idle.
+new_host
+export MSAM_FAKE_RESTART_MODE=refuse
+export MSAM_FAKE_EXIT_MODE=stale
+seed_agent %1 idle claude claude-1 101
+seed_agent %2 working codex codex-2 102
+seed_agent %3 working agy agy-3 103
+batch=10000000-0000-4000-8000-000000000016
+write_request "$batch" "-"
+submit_and_run "$batch"
+assert_eq "$(grep -c 'agent prompt %1 /exit' "$MSAM_UPDATER_TEST_DATA/commands.log")" "1"
+printf 'blocked\n' > "$MSAM_UPDATER_TEST_DATA/1.status"
+for _pass in 1 2 3 4; do "$UPDATER" run-once >/dev/null; done
+assert_eq "$(grep -c 'agent prompt %1' "$MSAM_UPDATER_TEST_DATA/commands.log")" "2"
+status=$("$UPDATER" status)
+assert_contains "$status" "$(printf 'TARGET\t1\texiting\t0\tattention_blocked\t')"
+assert_contains "$status" "$(printf 'COUNTS\t3\t0\t2\t1\t0\t0')"
+printf 'idle\n' > "$MSAM_UPDATER_TEST_DATA/1.status"
+export MSAM_FAKE_EXIT_MODE=shell
+"$UPDATER" run-once >/dev/null
+assert_eq "$(grep -c 'agent prompt %1 /exit' "$MSAM_UPDATER_TEST_DATA/commands.log")" "2"
+assert_contains "$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")" "--resume claude-1"
+unset MSAM_FAKE_RESTART_MODE
+
 # A failed executable update must leave every agent process untouched.
 new_host
 seed_agent %1 idle claude claude-1 101

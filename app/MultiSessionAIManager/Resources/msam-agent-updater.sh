@@ -664,6 +664,30 @@ foreground_pid() {
   printf '%s' "$value"
 }
 
+# An agent acts on what is typed only while it is idle or done. In the middle of
+# a turn it queues the text and runs it when the turn ends; showing a question,
+# it takes the text for an answer. A queued /exit used to fire after this worker
+# had stopped watching the pane, so the conversation closed and nobody resumed
+# it. The state is therefore read again before every command, not only before
+# the first one.
+agent_accepts_input() {
+  case "$(agent_state "$1")" in
+    idle|done) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# What a target that may not be typed into is waiting for.
+waiting_message() {
+  state=$(agent_state "$1")
+  case "$state" in
+    idle|done) printf 'waiting_for_exit' ;;
+    working) printf 'working' ;;
+    blocked|unknown|error) printf 'attention_%s' "$state" ;;
+    *) printf 'attention_unknown' ;;
+  esac
+}
+
 kind_matches() {
   expected=$1 actual=$2
   case "$expected:$actual" in
@@ -792,6 +816,12 @@ process_target() {
       mark_target "$batch_dir" "$index" restored restored
       return 0
     fi
+    if [ -n "$snapshot" ] && [ "$current_pid" = "$original_pid" ] && ! agent_accepts_input "$snapshot"; then
+      # Busy, or asking something: whatever was typed before is still to come.
+      # Waiting costs no attempt.
+      mark_target "$batch_dir" "$index" exiting "$(waiting_message "$snapshot")"
+      return 0
+    fi
     if [ -n "$snapshot" ] && [ "$current_pid" = "$original_pid" ]; then
       exit_attempts=$(cat "$batch_dir/target.$index.exit-attempts")
       if [ "$exit_attempts" -ge 3 ]; then
@@ -818,8 +848,11 @@ process_target() {
             current_pid=$(foreground_pid "$socket" "$pane")
           done
         fi
+        # /restart was refused (Remote Control connected, not a native install)
+        # only if the agent is idle again and nothing changed. An agent that is
+        # busy now is restarting, or kept the command for later: no /exit.
         if [ -n "$snapshot" ] && snapshot_is_expected "$snapshot" "$tool" "$conversation" \
-           && [ "$current_pid" = "$original_pid" ] \
+           && [ "$current_pid" = "$original_pid" ] && agent_accepts_input "$snapshot" \
            && ! claude_restarted_in_place "$batch_dir" "$index" "$socket" "$pane" "$current_pid" "$snapshot"; then
           run_bounded "$INSPECT_TIMEOUT_SECONDS" env HERDR_SOCKET_PATH="$socket" herdr agent prompt "$pane" /exit >/dev/null 2>&1 || return 0
           snapshot=$(agent_snapshot "$socket" "$pane" 2>/dev/null || :)
@@ -837,7 +870,7 @@ process_target() {
       elif [ -n "$current_pid" ] && { [ "$current_pid" != "$original_pid" ] || { [ "$tool" = claude ] && claude_restarted_in_place "$batch_dir" "$index" "$socket" "$pane" "$current_pid" "$snapshot"; }; }; then
         mark_target "$batch_dir" "$index" restored restored
       else
-        mark_target "$batch_dir" "$index" exiting waiting_for_exit
+        mark_target "$batch_dir" "$index" exiting "$(waiting_message "$snapshot")"
       fi
       return 0
     fi
@@ -1045,7 +1078,14 @@ status_output() {
     case "$target_phase" in
       restored) restored=$((restored + 1)) ;;
       failed) failed=$((failed + 1)) ;;
-      exited|exiting) retrying=$((retrying + 1)) ;;
+      exited|exiting)
+        # A target held up by its agent is counted as that, not as a retry.
+        case "$message" in
+          working) working=$((working + 1)) ;;
+          attention_*) attention=$((attention + 1)) ;;
+          *) retrying=$((retrying + 1)) ;;
+        esac
+        ;;
       pending)
         case "$message" in working) working=$((working + 1)) ;; *) attention=$((attention + 1)) ;; esac
         ;;

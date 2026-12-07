@@ -184,6 +184,28 @@ conversations on current binaries without running package managers. Each target
 is re-fetched from Herdr and compared with its original native conversation reference, kind,
 pane, and required foreground process before exit. Idle/done agents roll immediately;
 working agents stay pending; blocked/unknown/error states receive no input.
+
+That state is read again before every command, not only before the first. An
+agent acts on what is typed only while it is idle or done: in the middle of a
+turn it queues the text and runs it when the turn ends, and one that shows a
+question takes the text for an answer. A turn can begin between the check and
+the first command (someone types, or sends a prompt through Claude Code's
+Remote Control), so a target whose agent is no longer idle is typed into no
+further. It waits as `working` or `attention_<state>`, which spends no attempt,
+and carries on once the agent is idle: by then the agent has run a `/restart`
+it kept, or it is asked to `/exit`. Typing on regardless used to queue up to
+three `/exit` behind the first command; they ran when the turn ended, after the
+worker had given the target up as `exit_attempts_exhausted`, and the
+conversation closed with nothing left to resume it.
+
+Claude Code refuses `/restart` while Remote Control is connected ("Can't
+restart while Remote Control is connected…"), and documents the command for its
+native install only. A refusal leaves the agent idle in the same process, so
+the worker's next command is `/exit` and the conversation comes back through
+`herdr agent start … --resume`, which is also what Claude Code's message
+advises. The worker does not switch Remote Control off, which Claude Code
+offers only through an interactive panel, and does not switch it on again for
+the resumed conversation.
 Restore calls use only the registry-owned arguments and stop after three failed
 attempts. An ordinary pane can never become a target because it has no valid,
 current supported-agent identity.

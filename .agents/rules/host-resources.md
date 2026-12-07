@@ -51,6 +51,9 @@ agent updates), `docs/host-metrics.md`, `docs/host-setup.md`, `docs/security.md`
   boundary.
 - Blocked, unknown or error states receive no input. Restores stop after three failed attempts.
   An ordinary shell pane can never become a target.
+- The agent's state is read before every command typed into it, not only the first. A busy agent
+  queues what is typed and runs it when its turn ends, so a target that is no longer idle waits
+  (`working`, `attention_<state>`) without spending an attempt.
 - A version that is unchanged or older after "success" counts as `failed_update`.
 - On macOS, quarantine is removed only under the verified-artifacts policy, after strict signature,
   publisher, `spctl` and inode checks. Never use UI scripting or a global Gatekeeper change.
