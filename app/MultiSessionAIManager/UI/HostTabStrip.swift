@@ -116,11 +116,15 @@ struct HostTabStrip: View {
                         }
                         // Also behind Herdr's own "new", which depends on what
                         // Herdr draws; this entry does not.
-                        Button("New Browser Space") {
-                            store.select(tab.id)
-                            onNewBrowserSpace(tab)
+                        // A browser space is a Herdr space; a terminal-only
+                        // host has no Herdr to hold one.
+                        if hosts.first(where: { $0.id == tab.hostID })?.usesHerdr ?? true {
+                            Button("New Browser Space") {
+                                store.select(tab.id)
+                                onNewBrowserSpace(tab)
+                            }
+                            Divider()
                         }
-                        Divider()
                         Menu("Theme") {
                             Button("Default (Global)") {
                                 store.setTheme(nil, for: tab.id)

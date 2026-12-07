@@ -60,6 +60,22 @@ final class AddHostProvisioningModel {
             && (updaterSetup == .ready || updaterSetup == .skipped)
     }
 
+    /// A host can be kept for its terminal and its port forwards alone. That
+    /// is offered once the SSH login is proven and Herdr is known not to be
+    /// usable here: not installed, too old, or its check failed.
+    var canUseWithoutHerdr: Bool {
+        guard !isBusy, connection.state == .connected, !herdrReady else { return false }
+        switch herdr.state {
+        case .idle, .probing, .installing: return false
+        default: return true
+        }
+    }
+
+    /// A terminal-only host needs nothing on the host, only the proven login.
+    var canSaveTerminalOnly: Bool {
+        !isBusy && connection.state == .connected
+    }
+
     var canSkipUpdater: Bool {
         guard !isBusy, herdrReady, metricsState == .ready, !updaterSkipped else { return false }
         switch updater.state {

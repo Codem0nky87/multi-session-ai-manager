@@ -145,7 +145,7 @@ import Foundation
     #expect(object["keyID"] as? String == host.keyID)
     #expect(Set(object.keys) == [
         "id", "name", "address", "port", "username", "keyID", "defaultWorkdir",
-        "agentUpdaterSetup", "gatekeeperPolicy"
+        "agentUpdaterSetup", "gatekeeperPolicy", "kind"
     ])
 }
 

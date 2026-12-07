@@ -15,6 +15,15 @@ enum HostGatekeeperPolicy: String, Codable, Sendable {
     case verifiedVendorArtifacts
 }
 
+/// What a host's tab runs.
+enum HostKind: String, Codable, Sendable {
+    /// Herdr in the tab, with the host service beside it.
+    case herdr
+    /// The account's login shell and nothing else. Nothing is installed on the
+    /// host and nothing is started beside the tab; see `docs/host-setup.md`.
+    case terminal
+}
+
 struct Host: Identifiable, Codable, Equatable, Sendable {
     enum ValidationError: Error, Equatable, LocalizedError, Sendable {
         case missingName
@@ -48,6 +57,11 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
     var defaultWorkdir: String
     var agentUpdaterSetup: HostAgentUpdaterSetup
     var gatekeeperPolicy: HostGatekeeperPolicy
+    var kind: HostKind
+
+    /// False for a terminal-only host. Everything that needs Herdr or the host
+    /// service on the host asks this, and is neither started nor shown without it.
+    var usesHerdr: Bool { kind == .herdr }
 
     init(
         id: UUID = UUID(),
@@ -58,7 +72,8 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
         keyID: String,
         defaultWorkdir: String,
         agentUpdaterSetup: HostAgentUpdaterSetup = .unchecked,
-        gatekeeperPolicy: HostGatekeeperPolicy = .manualApproval
+        gatekeeperPolicy: HostGatekeeperPolicy = .manualApproval,
+        kind: HostKind = .herdr
     ) {
         self.id = id
         self.name = name
@@ -69,6 +84,7 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
         self.defaultWorkdir = defaultWorkdir
         self.agentUpdaterSetup = agentUpdaterSetup
         self.gatekeeperPolicy = gatekeeperPolicy
+        self.kind = kind
     }
 
     /// Key used in `KnownHostsStore`. Keep port 22 on the legacy address-only key
@@ -118,6 +134,7 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
         case defaultWorkdir
         case agentUpdaterSetup
         case gatekeeperPolicy
+        case kind
     }
 
     init(from decoder: Decoder) throws {
@@ -137,6 +154,11 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
             HostGatekeeperPolicy.self,
             forKey: .gatekeeperPolicy
         ) ?? .manualApproval
+        // Every host saved before there was a choice is a Herdr host. A kind
+        // this build does not know (written by a newer one) reads as Herdr
+        // too: a decoding error here would lose the whole list of hosts.
+        kind = (try container.decodeIfPresent(String.self, forKey: .kind))
+            .flatMap(HostKind.init(rawValue:)) ?? .herdr
         // A `herdr` blob persisted by an older build is simply ignored: the
         // Cloudflare Access / WARP metadata it held has no reader left.
     }
@@ -152,6 +174,7 @@ struct Host: Identifiable, Codable, Equatable, Sendable {
         try container.encode(defaultWorkdir, forKey: .defaultWorkdir)
         try container.encode(agentUpdaterSetup, forKey: .agentUpdaterSetup)
         try container.encode(gatekeeperPolicy, forKey: .gatekeeperPolicy)
+        try container.encode(kind, forKey: .kind)
     }
 }
 

@@ -59,6 +59,9 @@ final class HostAttentionCenter {
     /// Watches exactly these hosts: starts the ones that are new, stops the ones
     /// that are gone or whose details changed, and leaves the rest running.
     func watch(_ hosts: [Host]) {
+        // A terminal-only host has no service to ask, and is not to be given a
+        // second connection that could only wait in vain.
+        let hosts = hosts.filter(\.usesHerdr)
         var wanted: [UUID: Host] = [:]
         for host in hosts { wanted[host.id] = host }
 

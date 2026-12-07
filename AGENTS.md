@@ -170,6 +170,10 @@ The key and the signing files exist only on the build Mac. Details and the fresh
   passwords are never persisted. The app holds no VPN, tunnel or other transport credential.
 - **Transcripts:** never enable Herdr's pane screen-history and never capture terminal transcripts.
 - **Metrics payloads:** new fields are optional so an older collector still decodes.
+- **Terminal-only hosts:** a host can be saved without Herdr (`Host.kind == .terminal`): its tab is
+  a login shell, and nothing is installed or started beside it. Anything that runs a command on a
+  host when a tab connects, or shows a control that needs Herdr or the host service, asks
+  `Host.usesHerdr` first.
 - **Commit messages:** `type(scope): the user-visible outcome in plain words`, with type `feat`,
   `fix`, `docs` or `test`.
 

@@ -3,7 +3,9 @@
 **This is a client for [Herdr](https://herdr.dev), the terminal agent manager.**
 It is not a fork of Herdr and it does not reimplement it — it runs the real
 `herdr` on your own machines over plain SSH and renders it natively on an iPad.
-You need Herdr installed on each host (the app can install it for you).
+You need Herdr installed on each host (the app can install it for you). A host
+can also be added without it, as a plain terminal with port forwarding and
+nothing installed on it.
 
 Herdr is a TUI, and `ssh -tt <host> herdr` already renders its interface
 byte-for-byte — so reproducing it would be wasted work. Instead the app opens an

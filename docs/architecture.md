@@ -49,6 +49,30 @@ connection can therefore land back in the same live session. The app has a
 bounded reconnect coordinator for transport loss; Herdr, not the app, owns the
 remote session snapshot and any agent-native restore reference.
 
+### A host without Herdr
+
+A host saved as terminal only (`Host.kind == .terminal`, see
+`docs/host-setup.md`) uses the same chain of objects and differs in three
+places, all read from `Host.usesHerdr`:
+
+| | Herdr host | Terminal-only host |
+|---|---|---|
+| Command in the PTY (`HostConnection.openTabPTY`) | `HerdrLaunchCommand` | `ShellLaunchCommand`: `cd <workdir>; exec "${SHELL:-/bin/sh}" -l` |
+| Scrollback (`HerdrHostSession.history(for:)`) | Herdr's (`.hostOwned`) | the app's (`.local`, 10,000 lines) |
+| Started beside the tab | metrics stream, outbox watcher, attention watch, spaces polling | nothing |
+
+The missing-Herdr sentinel is not looked for there, so `herdrMissing` cannot
+arise from a shell that happens to print it. Recovery is unchanged; it lands
+in a new shell, because nothing on the host keeps the old one.
+
+The rule for new work: whatever runs a command on a host when a tab connects,
+or shows a control that needs Herdr or the host service, asks
+`Host.usesHerdr` first. `TerminalOnlyHostTests` holds a terminal-only tab to
+one read-only check and the shell, and fails when something else is sent.
+A host that changes kind gets new sessions for its open tabs
+(`HostTabsModel.session(for:)`), since the command, the scrollback owner and
+the watchers all differ.
+
 ### Session states
 
 `HerdrHostSession.Status` is the whole model:

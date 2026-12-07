@@ -11,6 +11,8 @@ struct HostMetricsBarView: View {
     /// Whether the host's CPU power needs an administrator's approval. Nil
     /// leaves the power detail without the offer to give it.
     var powerAccess: PowerAccessModel? = nil
+    /// False for a host with no host service to report anything.
+    var showsGauges = true
 
     @Environment(\.portForwardingManager) private var portForwarding
     @State private var showingCPUDetail = false
@@ -31,6 +33,17 @@ struct HostMetricsBarView: View {
                 }
             }
 
+            if showsGauges {
+                gauges
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    /// CPU, GPU, memory, storage, network and power, as the host service reports
+    /// them. A terminal-only host has no host service, so its bar is the port
+    /// forwards pill alone.
+    @ViewBuilder private var gauges: some View {
             Button {
                 showingCPUDetail.toggle()
             } label: {
@@ -165,9 +178,6 @@ struct HostMetricsBarView: View {
                                        access: powerAccess)
                     .presentationCompactAdaptation(.popover)
             }
-
-        }
-        .padding(.horizontal, 16)
     }
 }
 

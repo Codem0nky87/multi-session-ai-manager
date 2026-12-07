@@ -47,8 +47,18 @@ final class HostTabsModel {
     }
 
     func session(for tab: HostTab) -> HerdrHostSession {
-        if let existing = sessions[tab.id] { return existing }
-        let host = hostStore.hosts.first(where: { $0.id == tab.hostID }) ?? Host.placeholder
+        let saved = hostStore.hosts.first(where: { $0.id == tab.hostID })
+        if let existing = sessions[tab.id] {
+            // A host that was given Herdr (or had it taken away) runs something
+            // else in its tabs: another command, another owner of the
+            // scrollback, other things beside the tab. The session built for
+            // the old kind is retired here, so that the same look at the tab
+            // that sees the new kind also gets the session for it.
+            guard let saved, saved.kind != existing.connection.host.kind else { return existing }
+            sessions[tab.id] = nil
+            Task { await existing.stop() }
+        }
+        let host = saved ?? Host.placeholder
         let session = HerdrHostSession(
             connection: HostConnection(
                 host: host,
@@ -161,16 +171,23 @@ struct RootView: View {
                 // (selecting, copying, sending a file, Apple Intelligence, the
                 // settings) is on the bar under it.
                 if !isCompact, let tab = selectedTab {
+                    // A terminal-only host has no host service: no gauges and no
+                    // providers, only its running port forwards.
+                    let usesHerdr = selectedHost?.usesHerdr ?? true
                     HostMetricsBarView(metricsModel: tabs.session(for: tab).metrics, hostID: tab.hostID,
                                        volumeUsage: tabs.session(for: tab).volumeUsage,
-                                       powerAccess: tabs.session(for: tab).powerAccess)
+                                       powerAccess: tabs.session(for: tab).powerAccess,
+                                       showsGauges: usesHerdr)
+                        .padding(.trailing, usesHerdr ? 0 : HerdrChromeMetrics.topBarTrailingInset)
                         .background(HerdrTheme.panel, ignoresSafeAreaEdges: [])
-                    ProviderPulseBarView(pulse: tabs.session(for: tab).metrics.pulse) { provider in
-                        selectedProviderForDetail = provider
+                    if usesHerdr {
+                        ProviderPulseBarView(pulse: tabs.session(for: tab).metrics.pulse) { provider in
+                            selectedProviderForDetail = provider
+                        }
+                        // Nothing follows the pills now that the cog is on the key bar.
+                        .padding(.trailing, HerdrChromeMetrics.topBarTrailingInset)
+                        .background(HerdrTheme.panel, ignoresSafeAreaEdges: [])
                     }
-                    // Nothing follows the pills now that the cog is on the key bar.
-                    .padding(.trailing, HerdrChromeMetrics.topBarTrailingInset)
-                    .background(HerdrTheme.panel, ignoresSafeAreaEdges: [])
                 }
                 // With no host open there is no terminal and no bar under it, so
                 // the settings are reached from here.
@@ -216,7 +233,10 @@ struct RootView: View {
                     // there is no control down there to keep clear of it, and the
                     // rows it costs are rows of the remote TUI.
                     .ignoresSafeArea(.container, edges: .bottom)
-                    .id(tab.id)
+                    // The kind is part of the identity: a tab whose host was
+                    // given Herdr gets a new session (see `session(for:)`),
+                    // and only a new view starts it.
+                    .id("\(tab.id.uuidString)|\((selectedHost?.kind ?? .herdr).rawValue)")
 
                     if showingIntelligence && !isCompact {
                         Divider().background(HerdrTheme.selection)
@@ -614,11 +634,13 @@ struct RootView: View {
 
     private func phoneTopBar(for tab: HostTab) -> some View {
         let session = tabs.session(for: tab)
+        let usesHerdr = session.connection.host.usesHerdr
         let heading = HerdrSpace.heading(host: title(for: tab), spaces: session.spaces.spaces)
         return PhoneTopBar(
             title: heading.title,
             subtitle: heading.subtitle,
             waiting: HerdrSpace.waitingCount(in: session.spaces.spaces),
+            showsMetrics: usesHerdr,
             openDrawer: {
                 setDrawer(true)
                 Task { await session.refreshSpaces() }
@@ -626,8 +648,9 @@ struct RootView: View {
             openMetrics: { showingHardwareMetricsSheet = true })
         // Herdr can be told to show another space from the terminal as well, so
         // what the line says is read again now and then, and whenever the
-        // session comes up.
+        // session comes up. A terminal-only host has no spaces to read.
         .task(id: "\(tab.id)-\(session.status == .live)") {
+            guard usesHerdr else { return }
             while !Task.isCancelled {
                 await session.refreshSpaces()
                 try? await Task.sleep(for: .seconds(15))
@@ -647,6 +670,7 @@ struct RootView: View {
                                     pill: tabs.attention.attention(for: open)?.pill)
             },
             hostName: tab.map { title(for: $0) } ?? "",
+            hostUsesHerdr: session?.connection.host.usesHerdr ?? true,
             spaces: session?.spaces.spaces ?? [],
             spacesFailure: session?.spaces.failure,
             providersNeedAttention: session?.metrics.pulse.hasRateLimitedProvider ?? false,
@@ -862,6 +886,9 @@ struct HostTerminalView: View {
                     // Herdr's "new" creates a workspace. Here it first asks which
                     // kind of space: Herdr's own, or a browser.
                     interceptTap: { column, row in
+                        // Only Herdr draws that button; in a plain shell the
+                        // same word on the screen is just a word.
+                        guard session.connection.host.usesHerdr else { return false }
                         let lines = session.terminal.lines
                         guard row < lines.count,
                               TerminalNewSpaceButton.isHit(column: column, row: lines[row].cells) else { return false }
@@ -906,6 +933,7 @@ struct HostTerminalView: View {
             // A browser space is wherever the terminal shows its placeholder, so
             // every repaint is looked at for one.
             .onChange(of: session.terminal.renderGeneration, initial: true) { _, _ in
+                guard session.connection.host.usesHerdr else { return }
                 session.browserSpaces.show(BrowserSpaceLocator.regions(in: session.terminal.lines))
             }
             // A new size (the keyboard, a turned device, a resized window) is

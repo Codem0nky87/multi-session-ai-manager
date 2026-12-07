@@ -12,11 +12,15 @@ struct HostPickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Session name (optional)") {
-                    TextField("default", text: $sessionName)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .accessibilityIdentifier("host.picker.session")
+                // A session is Herdr's. A terminal-only host opens a new shell
+                // per tab and has no name to attach to.
+                if hosts.contains(where: \.usesHerdr) {
+                    Section("Session name (optional)") {
+                        TextField("default", text: $sessionName)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("host.picker.session")
+                    }
                 }
                 Section("Host") {
                     if hosts.isEmpty {
@@ -27,11 +31,11 @@ struct HostPickerSheet: View {
                     }
                     ForEach(hosts) { host in
                         Button {
-                            onSelect(host.id, sessionName)
+                            onSelect(host.id, host.usesHerdr ? sessionName : "")
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(host.name)
-                                Text(host.sshDestination)
+                                Text(host.usesHerdr ? host.sshDestination : host.sshDestination + " · terminal only")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

@@ -4,16 +4,39 @@ struct AddHostWizardView: View {
     let store: HostStore
     let keyStore: KeyStore
     let knownHosts: KnownHostsStore
+    /// A saved terminal-only host that is being given Herdr. The wizard then
+    /// opens at the Herdr step, and its last step updates that host.
+    let upgrading: Host?
     let onSaved: (Host, Bool) -> Void
 
-    @State private var step = 1
-    @State private var draft = Host(name: "", address: "", username: "", keyID: "", defaultWorkdir: "")
+    @State private var step: Int
+    @State private var draft: Host
     @State private var provisioning: AddHostProvisioningModel?
     @State private var operations = HostSetupRestoreOperationCoordinator()
     @State private var isWorking = false
     @State private var isClosing = false
     @State private var errorMessage: String?
     @Environment(\.dismiss) private var dismiss
+
+    init(store: HostStore, keyStore: KeyStore, knownHosts: KnownHostsStore,
+         upgrading: Host? = nil, onSaved: @escaping (Host, Bool) -> Void) {
+        self.store = store
+        self.keyStore = keyStore
+        self.knownHosts = knownHosts
+        self.upgrading = upgrading
+        self.onSaved = onSaved
+        _step = State(initialValue: upgrading == nil ? 1 : 2)
+        _draft = State(initialValue: upgrading
+            ?? Host(name: "", address: "", username: "", keyID: "", defaultWorkdir: ""))
+    }
+
+    private var isTerminalOnly: Bool { draft.kind == .terminal }
+
+    private var title: String {
+        if isTerminalOnly { return "Add Host - Summary" }
+        if upgrading != nil { return "Set Up Herdr - Step \(step - 1) of 3" }
+        return "Add Host - Step \(step) of 4"
+    }
 
     var body: some View {
         NavigationStack {
@@ -22,7 +45,12 @@ struct AddHostWizardView: View {
                              host: draft, onContinue: beginSetup)
             } else if let model = provisioning {
                 setupSteps(model)
+            } else {
+                AppBackground()
             }
+        }
+        .task {
+            if let upgrading, provisioning == nil { beginSetup(upgrading) }
         }
         .interactiveDismissDisabled(isWorking || isClosing)
         .onDisappear { closeConnection() }
@@ -58,7 +86,7 @@ struct AddHostWizardView: View {
                 .padding(Theme.Space.md)
             }
         }
-        .navigationTitle("Add Host - Step \(step) of 4")
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Theme.bg, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
@@ -90,7 +118,29 @@ struct AddHostWizardView: View {
                 case .connected:
                     herdrStatus(model)
                 }
+                if upgrading == nil, model.canUseWithoutHerdr {
+                    terminalOnlyOffer
+                }
             }
+        }
+    }
+
+    /// The way past this step for a host that is wanted for its terminal and
+    /// its port forwards only. Until there was one, the wizard could not be
+    /// finished without installing Herdr and the host service.
+    private var terminalOnlyOffer: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Divider().overlay(Theme.textSecondary.opacity(0.3))
+            Text("Only need a terminal and port forwarding on this host? Add it without Herdr. Nothing is installed on it.")
+                .font(Theme.body(13))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Use without Herdr") {
+                draft.kind = .terminal
+                step = 4
+            }
+            .disabled(isWorking)
+            .accessibilityIdentifier("host.wizard.terminal-only")
         }
     }
 
@@ -312,14 +362,23 @@ struct AddHostWizardView: View {
                 LabeledContent("Name", value: draft.name)
                 LabeledContent("SSH", value: "\(draft.username)@\(draft.address):\(draft.port)")
                 LabeledContent("Workdir", value: draft.defaultWorkdir.isEmpty ? "Host default" : draft.defaultWorkdir)
-                LabeledContent("Background updater", value: model.updaterSetup == .ready ? "Ready" : "Skipped")
-                LabeledContent("Downloaded-app approval", value: draft.gatekeeperPolicy == .manualApproval ? "Manual" : "Verified artifacts")
-                NeonButton(title: "Save Host", systemImage: "checkmark", enabled: model.canContinue && !isWorking) {
+                if isTerminalOnly {
+                    LabeledContent("Tab", value: "Terminal only")
+                    Text("This host is added without Herdr. Its tab is your login shell, and port forwarding works as on any host. Nothing is installed on it. A shell does not survive a lost connection: to have sessions that do, set up Herdr later from the host's settings.")
+                        .font(Theme.body(13))
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    LabeledContent("Background updater", value: model.updaterSetup == .ready ? "Ready" : "Skipped")
+                    LabeledContent("Downloaded-app approval", value: draft.gatekeeperPolicy == .manualApproval ? "Manual" : "Verified artifacts")
+                }
+                NeonButton(title: "Save Host", systemImage: "checkmark",
+                           enabled: (isTerminalOnly ? model.canSaveTerminalOnly : model.canContinue) && !isWorking) {
                     do {
                         draft.agentUpdaterSetup = model.updaterSetup
                         let host = try draft.validated()
-                        store.add(host)
-                        onSaved(host, true)
+                        if upgrading == nil { store.add(host) } else { store.update(host) }
+                        onSaved(host, upgrading == nil)
                         dismiss()
                     } catch {
                         errorMessage = error.localizedDescription
@@ -351,6 +410,9 @@ struct AddHostWizardView: View {
 
     private func beginSetup(_ host: Host) {
         draft = host
+        // Every pass through the wizard starts as a Herdr host; "Use without
+        // Herdr" is chosen again, or not, on the next step.
+        draft.kind = .herdr
         let model = AddHostProvisioningModel(connection: HostConnection(
             host: host, keyStore: keyStore, knownHosts: knownHosts
         ))
@@ -371,8 +433,15 @@ struct AddHostWizardView: View {
     }
 
     private func goBack() {
-        if step > 2 {
+        if isTerminalOnly {
+            // The summary was reached by skipping; undo the choice with the step.
+            draft.kind = .herdr
+            step = 2
+        } else if step > 2 {
             step -= 1
+        } else if upgrading != nil {
+            // The saved host's details are not this wizard's to edit.
+            dismiss()
         } else {
             guard let model = provisioning else { return }
             isClosing = true

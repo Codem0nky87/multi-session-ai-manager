@@ -53,6 +53,45 @@ The add-host wizard has four steps:
 connection and the next attempt checks the current endpoint again. Cancelling
 the wizard cancels outstanding setup work and closes its SSH connection.
 
+### A host without Herdr (terminal only)
+
+Some machines are wanted only for a shell and for port forwards: a server
+where nothing may be installed, a jump box, an appliance. On step 2, once the
+SSH connection is up and Herdr is not usable there (not installed, too old, or
+its check failed), **Use without Herdr** goes straight to the summary and
+saves the host as *terminal only*. The host services and session-restore steps
+are skipped, and the Herdr setup sheet that follows a new host is not opened.
+
+What such a host is:
+
+- **Its tab is the account's login shell**, started in the default working
+  directory when one is set (`~` and `~/…` mean the home folder; a folder that
+  has gone leaves the shell at home). On Windows it is PowerShell. The key bar,
+  selection and copy, links, voice input and sending a file work as in any tab.
+- **Nothing is installed and nothing is started beside the tab.** Connecting
+  runs one read-only check of which system answered and then the shell: no
+  host service, no outbox watcher, no second connection for attention, no
+  Herdr command. Sending a file creates `~/.msam/uploads` at that moment, on
+  that action only.
+- **The app keeps the scrollback** (10,000 lines), because there is no Herdr
+  to keep it. A full-screen program draws on the alternate screen, as in any
+  terminal, and has no app scrollback while it runs.
+- **A shell does not survive a lost connection.** After a drop, or after
+  `exit`, the tab reconnects into a new shell; what ran in the old one is gone.
+- **Port forwarding and the in-app browser through a forward** work as on any
+  host. A forward through a hop still needs an SSH client on the host.
+- **What needs Herdr or the host service is not shown** for it: the metrics
+  bar and provider pills, the attention pill, browser spaces, the spaces rows
+  of the iPhone drawer, the session name in *Open Host*, and the Host Service,
+  AI Agents and Plugins sections of the host editor. Apple Intelligence's pane
+  and tab actions answer that the host is terminal only.
+
+**Edit host → Herdr → Set up Herdr** turns a terminal-only host into a Herdr
+host later: it runs the wizard's Herdr, services and session-restore steps for
+the saved host, and its **Save Host** updates that host. Tabs open on it start
+Herdr the next time they are shown. Herdr installed on the host by other means
+changes nothing until then.
+
 ### Windows hosts
 
 A Windows host needs OpenSSH Server, and an account to connect as that is in

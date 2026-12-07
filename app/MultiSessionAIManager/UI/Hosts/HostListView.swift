@@ -68,7 +68,9 @@ struct HostListView: View {
                         keyStore: keyStore,
                         knownHosts: knownHosts,
                         onSaved: { host, isNew in
-                            if isNew { pendingNewHostSetup = host }
+                            // The sheet that follows sets up Herdr's extras. A
+                            // terminal-only host was added to have none of it.
+                            if isNew, host.usesHerdr { pendingNewHostSetup = host }
                         }
                     )
                     .preferredColorScheme(.dark)
@@ -181,8 +183,11 @@ struct HostListView: View {
                     }
                 }
                 .contextMenu {
-                    Button { sheetRoute = .service(host) } label: {
-                        Label("Manage Host Service", systemImage: "server.rack")
+                    // A terminal-only host has no host service to manage.
+                    if host.usesHerdr {
+                        Button { sheetRoute = .service(host) } label: {
+                            Label("Manage Host Service", systemImage: "server.rack")
+                        }
                     }
                     Button {
                         sheetRoute = .edit(host)
@@ -220,7 +225,12 @@ struct HostListView: View {
                     .font(Theme.mono(13))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
-                    if host.agentUpdaterSetup.needsWarning {
+                    if !host.usesHerdr {
+                        Label("Terminal only", systemImage: "terminal")
+                            .font(Theme.body(12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .accessibilityIdentifier("host.terminal-only")
+                    } else if host.agentUpdaterSetup.needsWarning {
                         Label("Background updates need setup", systemImage: "exclamationmark.triangle.fill")
                             .font(Theme.body(12))
                             .foregroundStyle(Theme.warning)

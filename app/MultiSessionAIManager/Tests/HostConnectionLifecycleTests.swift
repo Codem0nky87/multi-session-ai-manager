@@ -72,13 +72,13 @@ private actor HostConnectGate {
         let connection = try makeConnection(transport: transport, function: #function)
 
         await #expect(throws: HostConnection.PTYUnavailable.self) {
-            _ = try await connection.openHerdrPTY(sessionName: nil, cols: 80, rows: 24) { _ in }
+            _ = try await connection.openTabPTY(sessionName: nil, cols: 80, rows: 24) { _ in }
         }
 
         await connection.connect()
         #expect(connection.state == .connected)
 
-        let channel = try await connection.openHerdrPTY(sessionName: nil, cols: 80, rows: 24) { _ in }
+        let channel = try await connection.openTabPTY(sessionName: nil, cols: 80, rows: 24) { _ in }
         #expect(channel.isOpen)
         #expect(transport.openedPTYs.last?.command.contains("exec herdr") == true)
     }

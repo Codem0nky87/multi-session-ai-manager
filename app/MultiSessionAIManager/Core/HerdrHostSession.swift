@@ -42,6 +42,13 @@ final class HerdrHostSession {
 
         var buffer = Data()
         var finished = false
+
+        /// A terminal-only host is not asked for Herdr, so there is nothing to
+        /// look for: its scan is over before it begins. A shell prints whatever
+        /// the user makes it print, this text included.
+        init(looksForSentinel: Bool) {
+            finished = !looksForSentinel
+        }
     }
 
     /// Tunables for the idle-connection heartbeat. One mechanism serves two
@@ -153,7 +160,7 @@ final class HerdrHostSession {
         connection: HostConnection,
         sessionName: String?,
         watchIdentity: String = "default",
-        terminal: TerminalEmulator = TerminalEmulator(history: .hostOwned),
+        terminal: TerminalEmulator? = nil,
         liveness: LivenessPolicy = .init(),
         recovery: RecoveryPolicy = .init()
     ) {
@@ -162,11 +169,20 @@ final class HerdrHostSession {
         self.powerAccess = PowerAccessModel(connection: connection)
         self.sessionName = sessionName
         self.watchIdentity = watchIdentity
-        self.terminal = terminal
+        self.terminal = terminal ?? TerminalEmulator(history: Self.history(for: connection.host))
         self.browserSpaces = BrowserSpaceModel(hostID: connection.host.id)
         self.liveness = liveness
         self.recovery = recovery
         HostMetricsLifecycle.shared.register(self)
+    }
+
+    /// Lines of scrollback the app keeps for a terminal-only tab.
+    static let shellScrollbackLines = 10_000
+
+    /// Who keeps what has scrolled off the screen. Herdr repaints a fixed frame
+    /// and keeps its panes' history itself; a plain shell has nobody but the app.
+    static func history(for host: Host) -> TerminalHistoryPolicy {
+        host.usesHerdr ? .hostOwned : .local(limit: shellScrollbackLines)
     }
 
     /// Whether the heartbeat should spend a round trip: only when the link has
@@ -210,12 +226,12 @@ final class HerdrHostSession {
 
         do {
             let terminal = self.terminal
-            let scanState = NIOLockedValueBox(SentinelScanState())
+            let scanState = NIOLockedValueBox(SentinelScanState(looksForSentinel: connection.host.usesHerdr))
             let sentinelBytes = Data(HerdrLaunchCommand.missingSentinel.utf8)
             let lastOutputAt = self.lastOutputAt
             lastOutputAt.withLockedValue { $0 = .now }
             let opened = TerminalGridSize(cols: terminal.cols, rows: terminal.rows)
-            let channel = try await connection.openHerdrPTY(
+            let channel = try await connection.openTabPTY(
                 sessionName: sessionName,
                 cols: opened.cols,
                 rows: opened.rows,
@@ -300,6 +316,9 @@ final class HerdrHostSession {
     /// user's back.
     /// Open (or reopen) the outbox watch. Safe to call repeatedly.
     func ensureWatching() async {
+        // The watch creates `~/.msam` on the host. A terminal-only host is one
+        // where connecting writes nothing; it has no outbox to watch either.
+        guard connection.host.usesHerdr else { return }
         guard status == .live, let service = connection.provisioningCommandRunner else { return }
         guard watchChannel?.isOpen != true else { return }
         if let watchTask {
@@ -393,6 +412,9 @@ final class HerdrHostSession {
     }
 
     func ensureMetricsStream() async {
+        // Opening the stream installs the host service where it is missing. On
+        // a terminal-only host nothing is installed, so there is no stream.
+        guard connection.host.usesHerdr else { return }
         guard status == .live, let service = connection.provisioningCommandRunner else { return }
         guard !HostMetricsLifecycle.shared.isUpdating(connection.host) else { return }
         guard metricsChannel?.isOpen != true else { return }

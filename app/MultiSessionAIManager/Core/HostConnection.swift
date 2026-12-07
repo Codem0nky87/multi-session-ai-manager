@@ -106,13 +106,13 @@ final class HostConnection {
         state == .connected ? service : nil
     }
 
-    func openHerdrPTY(
+    func openTabPTY(
         sessionName: String?,
         cols: Int,
         rows: Int,
         onOutput: @escaping @Sendable (Data) -> Void
     ) async throws -> PTYChannel {
-        try await openHerdrPTY(
+        try await openTabPTY(
             sessionName: sessionName,
             cols: cols,
             rows: rows,
@@ -121,10 +121,11 @@ final class HostConnection {
         )
     }
 
-    /// Open an interactive PTY running Herdr on this host. Available only while
-    /// this exact connection is authenticated, mirroring the provisioner's rule:
-    /// it reuses the host-key-verified service and never opens a parallel session.
-    func openHerdrPTY(
+    /// Open the tab's interactive PTY: Herdr, or on a terminal-only host the
+    /// account's login shell. Available only while this exact connection is
+    /// authenticated, mirroring the provisioner's rule: it reuses the
+    /// host-key-verified service and never opens a parallel session.
+    func openTabPTY(
         sessionName: String?,
         cols: Int,
         rows: Int,
@@ -133,7 +134,12 @@ final class HostConnection {
     ) async throws -> PTYChannel {
         guard state == .connected else { throw PTYUnavailable() }
         let isWindows = service.isWindows
-        let cmd = isWindows ? HerdrLaunchCommand.windowsLaunch(sessionName: sessionName) : HerdrLaunchCommand.launch(sessionName: sessionName)
+        let cmd: String
+        if host.usesHerdr {
+            cmd = isWindows ? HerdrLaunchCommand.windowsLaunch(sessionName: sessionName) : HerdrLaunchCommand.launch(sessionName: sessionName)
+        } else {
+            cmd = isWindows ? ShellLaunchCommand.windowsLaunch(workdir: host.defaultWorkdir) : ShellLaunchCommand.launch(workdir: host.defaultWorkdir)
+        }
         return try await service.openPTY(
             command: cmd,
             cols: cols,

@@ -21,6 +21,8 @@ struct PhoneTopBar: View {
     let subtitle: String
     /// Spaces whose agent has stopped to ask something.
     let waiting: Int
+    /// False on a terminal-only host, which has no host service to measure it.
+    var showsMetrics = true
     let openDrawer: () -> Void
     let openMetrics: () -> Void
 
@@ -63,15 +65,17 @@ struct PhoneTopBar: View {
                     .accessibilityIdentifier("msam.phone.waiting")
             }
 
-            Button(action: openMetrics) {
-                Image(systemName: "gauge.with.needle")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(HerdrTheme.subtext)
-                    .frame(width: 44, height: HerdrChromeMetrics.minimumHitTarget)
-                    .contentShape(Rectangle())
+            if showsMetrics {
+                Button(action: openMetrics) {
+                    Image(systemName: "gauge.with.needle")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(HerdrTheme.subtext)
+                        .frame(width: 44, height: HerdrChromeMetrics.minimumHitTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Hardware metrics")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Hardware metrics")
         }
         .frame(height: HerdrChromeMetrics.minimumHitTarget)
     }
@@ -90,6 +94,9 @@ struct PhoneDrawer: View {
     let hosts: [HostRow]
     /// The host on screen, for the heading over its spaces. Empty: none is open.
     let hostName: String
+    /// False on a terminal-only host: no spaces to list, no host service or
+    /// providers to open.
+    var hostUsesHerdr = true
     let spaces: [HerdrSpace]
     /// Why the spaces could not be read, if they could not.
     let spacesFailure: String?
@@ -135,7 +142,7 @@ struct PhoneDrawer: View {
                             icon("plus")
                         } action: { openAnotherHost() }
 
-                        if !hostName.isEmpty {
+                        if !hostName.isEmpty, hostUsesHerdr {
                             heading("Spaces on \(hostName)")
                             ForEach(spaces) { space in
                                 row(space.name, detail: space.detail, selected: space.isFocused,
@@ -165,7 +172,7 @@ struct PhoneDrawer: View {
                 Divider().overlay(TerminalKeyBarStyle.edge)
                 VStack(spacing: 0) {
                     row("Settings", id: "msam.settings") { icon(TerminalKeyBar.settingsSymbol) } action: { openSettings() }
-                    if !hostName.isEmpty {
+                    if !hostName.isEmpty, hostUsesHerdr {
                         row("Host metrics", id: "msam.drawer.metrics") { icon("gauge.with.needle") } action: { openMetrics() }
                         row("AI providers", id: "msam.drawer.providers") {
                             icon("sparkles")

@@ -190,15 +190,20 @@ extension HerdrHostSession {
 
     private var isWindowsHost: Bool { connection.provisioningCommandRunner?.isWindows ?? false }
 
+    // A terminal-only host has no Herdr to ask or to tell: each of these would
+    // run a `herdr` command there and report its absence as a failure.
     func refreshSpaces() async {
+        guard connection.host.usesHerdr else { return }
         await spaces.refresh(sessionName: sessionName, windows: isWindowsHost, run: runForSpaces)
     }
 
     func showSpace(_ space: HerdrSpace) async {
+        guard connection.host.usesHerdr else { return }
         await spaces.focus(space, sessionName: sessionName, windows: isWindowsHost, run: runForSpaces)
     }
 
     func newSpace() async {
+        guard connection.host.usesHerdr else { return }
         await spaces.create(sessionName: sessionName, windows: isWindowsHost, run: runForSpaces)
     }
 }

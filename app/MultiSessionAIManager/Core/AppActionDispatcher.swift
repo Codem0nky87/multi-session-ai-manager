@@ -31,11 +31,14 @@ public final class AppActionDispatcher: AppActionHandling {
         case hostNotConnected
         case tabNotFound(String)
         case hostNotFound(String)
+        case hostHasNoHerdr
 
         public var errorDescription: String? {
             switch self {
             case .hostNotConnected:
                 return "Host session is not connected."
+            case .hostHasNoHerdr:
+                return "This host is terminal only. It has no Herdr to split, close or zoom panes, or to open tabs in."
             case .tabNotFound(let name):
                 return "Host tab '\(name)' is not currently open."
             case .hostNotFound(let name):
@@ -59,6 +62,17 @@ public final class AppActionDispatcher: AppActionHandling {
         self.hostStore = hostStore
         self.getActiveSession = getActiveSession
         self.onOpenSheet = onOpenSheet
+    }
+
+    /// The live session the pane and tab actions act on. Those are Herdr's
+    /// own commands, so a terminal-only host is refused by name instead of
+    /// being sent a command that could only fail.
+    private func herdrSession() throws -> HerdrHostSession {
+        guard let session = getActiveSession(), session.status == .live else {
+            throw ActionError.hostNotConnected
+        }
+        guard session.connection.host.usesHerdr else { throw ActionError.hostHasNoHerdr }
+        return session
     }
 
     public func dispatch(_ action: AppAction) async throws {
@@ -111,9 +125,7 @@ public final class AppActionDispatcher: AppActionHandling {
             onOpenSheet(sheet)
 
         case .splitPane(let direction, let stagedCommand):
-            guard let session = getActiveSession(), session.status == .live else {
-                throw ActionError.hostNotConnected
-            }
+            let session = try herdrSession()
             let cmd = HerdrWindowCommands.makeSplitPaneCommand(direction: direction)
             _ = try await session.connection.service.run(cmd)
             if let stagedCommand, !stagedCommand.isEmpty {
@@ -121,9 +133,7 @@ public final class AppActionDispatcher: AppActionHandling {
             }
 
         case .createHerdrTab(let label, let stagedCommand):
-            guard let session = getActiveSession(), session.status == .live else {
-                throw ActionError.hostNotConnected
-            }
+            let session = try herdrSession()
             let cmd = HerdrWindowCommands.makeCreateTabCommand(label: label)
             _ = try await session.connection.service.run(cmd)
             if let stagedCommand, !stagedCommand.isEmpty {
@@ -131,16 +141,12 @@ public final class AppActionDispatcher: AppActionHandling {
             }
 
         case .closePane:
-            guard let session = getActiveSession(), session.status == .live else {
-                throw ActionError.hostNotConnected
-            }
+            let session = try herdrSession()
             let cmd = HerdrWindowCommands.makeClosePaneCommand()
             _ = try await session.connection.service.run(cmd)
 
         case .zoomPane:
-            guard let session = getActiveSession(), session.status == .live else {
-                throw ActionError.hostNotConnected
-            }
+            let session = try herdrSession()
             let cmd = HerdrWindowCommands.makeZoomPaneCommand()
             _ = try await session.connection.service.run(cmd)
         }

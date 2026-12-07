@@ -27,6 +27,9 @@ struct HostEditView: View {
     @State private var keyID: String
     @State private var agentUpdaterSetup: HostAgentUpdaterSetup
     @State private var gatekeeperPolicy: HostGatekeeperPolicy
+    /// Not a field of the form: it is chosen in the add-host wizard, and
+    /// changed only by setting Herdr up from here.
+    @State private var kind: HostKind
 
     @State private var keyIDs: [String] = []
 
@@ -50,6 +53,7 @@ struct HostEditView: View {
     @State private var showAIAgents = false
     @State private var showPlugins = false
     @State private var showHostService = false
+    @State private var showHerdrSetup = false
     @Environment(\.portForwardingManager) private var portForwarding
     /// Set while a key deletion is awaiting confirmation.
     @State private var pendingKeyDeletion: String?
@@ -81,6 +85,7 @@ struct HostEditView: View {
         _keyID = State(initialValue: host?.keyID ?? "")
         _agentUpdaterSetup = State(initialValue: host?.agentUpdaterSetup ?? .unchecked)
         _gatekeeperPolicy = State(initialValue: host?.gatekeeperPolicy ?? .manualApproval)
+        _kind = State(initialValue: host?.kind ?? .herdr)
     }
 
     private var isValid: Bool {
@@ -117,9 +122,16 @@ struct HostEditView: View {
                     authSection
                     workdirSection
                     if onContinue == nil {
-                        hostServiceSection
-                        aiAgentsSection
-                        pluginsSection
+                        // The service, the agents and the plugins all live in
+                        // Herdr or beside it. A terminal-only host has neither,
+                        // and says so in their place.
+                        if kind == .terminal {
+                            terminalOnlySection
+                        } else {
+                            hostServiceSection
+                            aiAgentsSection
+                            pluginsSection
+                        }
                         portForwardingSection
                     }
                     validationFeedback
@@ -216,6 +228,21 @@ struct HostEditView: View {
                 if let host = pluginsHost {
                     HostServiceSheet(host: host, keyStore: keyStore, knownHosts: knownHosts,
                                      onSetupChanged: persistUpdaterSetup)
+                }
+            }
+        )
+        .background(
+            Color.clear.sheet(isPresented: $showHerdrSetup) {
+                if let host = savedHost {
+                    AddHostWizardView(store: store, keyStore: keyStore, knownHosts: knownHosts,
+                                      upgrading: host) { updated, _ in
+                        // The wizard has saved it; the form follows, so that
+                        // "Save" here does not put the old kind back.
+                        kind = updated.kind
+                        agentUpdaterSetup = updated.agentUpdaterSetup
+                        gatekeeperPolicy = updated.gatekeeperPolicy
+                    }
+                    .preferredColorScheme(.dark)
                 }
             }
         )
@@ -449,6 +476,32 @@ struct HostEditView: View {
             host: candidate, isSaved: existingID != nil
         ) else { return nil }
         return try? candidate.validated()
+    }
+
+    /// The host as it is saved, whatever the form shows: setting Herdr up acts
+    /// on the host that exists, not on edits that have not been saved.
+    private var savedHost: Host? {
+        guard let existingID else { return nil }
+        return store.hosts.first(where: { $0.id == existingID })
+    }
+
+    private var terminalOnlySection: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                SectionLabel(text: "Herdr")
+                Text("Terminal only. Herdr is not set up on this host, so its tab is a login shell and nothing is installed on it. The host service, AI agents and plugins need Herdr.")
+                    .font(Theme.body(13))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { showHerdrSetup = true } label: {
+                    Label("Set up Herdr", systemImage: "arrow.down.circle")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(minHeight: 44)
+                }
+                .disabled(savedHost == nil)
+                .accessibilityIdentifier("host.herdr.setup")
+            }
+        }
     }
 
     private var hostServiceSection: some View {
@@ -745,7 +798,8 @@ struct HostEditView: View {
             keyID: keyID,
             defaultWorkdir: defaultWorkdir,
             agentUpdaterSetup: agentUpdaterSetup,
-            gatekeeperPolicy: gatekeeperPolicy
+            gatekeeperPolicy: gatekeeperPolicy,
+            kind: kind
         )
     }
 
@@ -761,7 +815,8 @@ struct HostEditView: View {
             keyID: keyID,
             defaultWorkdir: defaultWorkdir,
             agentUpdaterSetup: agentUpdaterSetup,
-            gatekeeperPolicy: gatekeeperPolicy
+            gatekeeperPolicy: gatekeeperPolicy,
+            kind: kind
         )
     }
 
