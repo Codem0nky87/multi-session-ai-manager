@@ -76,6 +76,40 @@ final class AgentUpgradeFlow {
 
     private var toolName: String { AgentToolRegistry.definition(for: tool).displayName }
 
+    // MARK: - A tool every account on the host shares
+
+    /// The administrator's command for this tool, when it is installed once
+    /// for every account. The first step is then not a request to the host
+    /// service, which has no right to touch that copy, but this command in a
+    /// terminal sheet.
+    var sharedInstallCommand: String? {
+        manager.tools.first { $0.tool == tool }.flatMap(AgentSharedInstallUpdate.command(for:))
+    }
+
+    private var installedBeforeSharedUpdate: String?
+
+    /// The terminal sheet is about to open.
+    func sharedUpdateStarted() {
+        installedBeforeSharedUpdate = manager.tools.first { $0.tool == tool }?.installed
+    }
+
+    /// The terminal sheet has closed, by its button or by a swipe. What the
+    /// command did is read from the host and not from the sheet: a wrong
+    /// password, a refusal and a network error all leave the old version, and
+    /// only a newer one moves the flow on to the sessions.
+    func sharedUpdateEnded() async {
+        begin(.upgrading, retry: .confirming)
+        let before = installedBeforeSharedUpdate
+        await manager.refresh()
+        guard stage == .upgrading else { return }
+        let installed = manager.tools.first { $0.tool == tool }?.installed
+        if let before, let installed, AgentVersionComparator.isNewer(installed, than: before) {
+            await loadSessions()
+        } else {
+            fail("\(toolName) is still at \(installed ?? before ?? "its old version"). The command did not finish the update. Start it again and read what it prints.")
+        }
+    }
+
     /// A step is talking to the host; the status is worth polling.
     var isBusy: Bool { stage == .upgrading || stage == .rolling }
 
@@ -89,6 +123,9 @@ final class AgentUpgradeFlow {
 
     var statusLine: String {
         if let progress { return AgentUpdatePresentation.batchTitle(progress) }
+        if stage == .upgrading, sharedInstallCommand != nil || installedBeforeSharedUpdate != nil {
+            return "Checking the installed version"
+        }
         return watched == nil ? "Contacting the host" : "Queued on host"
     }
 

@@ -55,6 +55,10 @@ agent updates), `docs/host-metrics.md`, `docs/host-setup.md`, `docs/security.md`
   queues what is typed and runs it when its turn ends, so a target that is no longer idle waits
   (`working`, `attention_<state>`) without spending an attempt.
 - A version that is unchanged or older after "success" counts as `failed_update`.
+- Who owns a launcher is decided by where it leads (`resolve_path`), not by its folder. A copy
+  shared by every account (an npm tree the account cannot write to) is never updated by the
+  worker, and the vendor's installer is never run over a launcher that leads to one. The app's
+  probe (`AgentToolVersionProbe`) applies the same rules; change both together.
 - On macOS, quarantine is removed only under the verified-artifacts policy, after strict signature,
   publisher, `spctl` and inode checks. Never use UI scripting or a global Gatekeeper change.
 

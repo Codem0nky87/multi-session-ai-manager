@@ -48,6 +48,18 @@ enum AgentUpdatePresentation {
                 detail: "Installed \(installed). Resolve duplicate or unsupported installation ownership on the host before updating."
             )
         }
+        if version.method == .npmShared {
+            // The host service cannot update a copy that every account
+            // shares. The guided upgrade runs the administrator's command.
+            let place = version.sharedPrefix.map { " under \($0)" } ?? ""
+            let newer = version.isUpdateAvailable ? version.latest : nil
+            return .init(
+                state: newer == nil ? .current : .updateAvailable,
+                action: newer == nil ? .none : .administratorAction,
+                status: newer.map { "\(installed) → \($0)" } ?? "Current · \(installed)",
+                detail: "Installed once for every account\(place). An administrator updates it."
+            )
+        }
         guard let latest = version.latest else {
             return .init(
                 state: .latestUnknown,

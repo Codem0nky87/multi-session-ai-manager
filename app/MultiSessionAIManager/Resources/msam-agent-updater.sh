@@ -305,11 +305,73 @@ tool_values() {
   esac
 }
 
+# Where a launcher leads, through every link. Deliberately not
+# $REALPATH_COMMAND: that one belongs to the Gatekeeper check.
+resolve_path() {
+  for resolver in /bin/realpath /usr/bin/realpath; do
+    if [ -x "$resolver" ]; then
+      "$resolver" -- "$1" 2>/dev/null || printf '%s\n' "$1"
+      return 0
+    fi
+  done
+  readlink -f -- "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+# The folder a shared npm install lives under (`/usr` for
+# `/usr/lib/node_modules/<package>/...`), or nothing. Shared means this account
+# cannot write there: every account on the host runs that one copy, and only an
+# administrator updates it.
+shared_npm_prefix() {
+  launcher=$1 package=$2
+  [ "$package" != - ] || return 0
+  target=$(resolve_path "$launcher")
+  case "$target" in
+    */lib/node_modules/"$package"/*) : ;;
+    *) return 0 ;;
+  esac
+  shared_prefix=${target%%/lib/node_modules/"$package"/*}
+  [ -n "$shared_prefix" ] && [ ! -w "$shared_prefix/lib/node_modules" ] || return 0
+  printf '%s' "$shared_prefix"
+}
+
+# Whether the launcher found is npm's own for this package. npm keeps a package
+# under its root and links one launcher to it. Other links may lead to the same
+# file (an entry in ~/.local/bin, made so a service with a short PATH finds the
+# tool), and a launcher in npm's usual place may lead somewhere else (a copy
+# shared by every account, with npm's private one left behind). So the question
+# is where the launcher ends up, not what it is called.
+npm_owns_launcher() {
+  launcher=$1 launcher_name=$2 package=$3
+  npm_root=$(run_bounded "$INSPECT_TIMEOUT_SECONDS" npm root -g 2>/dev/null || :)
+  if [ -n "$npm_root" ] && [ -d "$npm_root/$package" ]; then
+    package_dir=$(resolve_path "$npm_root/$package")
+    case "$(resolve_path "$launcher")" in
+      "$package_dir"/*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  # npm could not say where it keeps packages: its usual launcher, by name.
+  npm_prefix=$(run_bounded "$INSPECT_TIMEOUT_SECONDS" npm prefix -g 2>/dev/null || :)
+  [ -n "$npm_prefix" ] && [ "$launcher" = "$npm_prefix/bin/$launcher_name" ]
+}
+
 native_install_present() {
   tool=$1 native_path=$2
   case "$tool" in
     claude) [ -x "$native_path" ] && [ -d "$HOME/.local/share/claude/versions" ] ;;
-    codex) [ -x "$native_path" ] ;;
+    codex)
+      [ -x "$native_path" ] || return 1
+      # A launcher in the vendor's place that leads into a package manager's
+      # tree, or out of the home folder into a copy shared by every account,
+      # is not the vendor's own install. Its installer would replace that link
+      # with a private copy.
+      native_target=$(resolve_path "$native_path")
+      case "$native_target" in
+        */node_modules/*) return 1 ;;
+        "$HOME"/*|"$(resolve_path "$HOME")"/*) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
     antigravity) [ -x "$native_path" ] || [ -x "$HOME/.gemini/antigravity-cli/bin/agy" ] || [ -x "$HOME/.gemini/antigravity-cli/bin/antigravity" ] ;;
     *) return 1 ;;
   esac
@@ -516,8 +578,12 @@ update_tool() {
   fi
   if [ "$node_package" != - ] && command -v npm >/dev/null 2>&1 && run_bounded "$INSPECT_TIMEOUT_SECONDS" npm list -g --depth=0 "$node_package" >/dev/null 2>&1; then
     owners=$((owners + 1)); method=npm
-    owner_prefix=$(run_bounded "$INSPECT_TIMEOUT_SECONDS" npm prefix -g 2>/dev/null || :)
-    owner_path="$owner_prefix/bin/$executable_name"
+    if npm_owns_launcher "$executable" "$executable_name" "$node_package"; then
+      owner_path=$executable
+    else
+      # npm has the package, but it is not what this launcher runs.
+      owner_path=
+    fi
   fi
   if [ "$node_package" != - ] && command -v pnpm >/dev/null 2>&1 && run_bounded "$INSPECT_TIMEOUT_SECONDS" pnpm list -g --depth=0 "$node_package" >/dev/null 2>&1; then
     owners=$((owners + 1)); method=pnpm
@@ -533,7 +599,11 @@ update_tool() {
     fi
   fi
   [ "$owners" -le 1 ] || return 1
-  [ "$owners" -eq 1 ] && [ -n "$owner_path" ] && [ "$executable" = "$owner_path" ] || return 1
+  if ! { [ "$owners" -eq 1 ] && [ -n "$owner_path" ] && [ "$executable" = "$owner_path" ]; }; then
+    shared=$(shared_npm_prefix "$executable" "$node_package")
+    [ -z "$shared" ] || log_message "$tool is shared by every account under $shared; an administrator updates it"
+    return 1
+  fi
 
   case "$method" in
     homebrew) run_bounded "$COMMAND_TIMEOUT_SECONDS" brew upgrade --formula --yes "$brew_package" || return 1 ;;

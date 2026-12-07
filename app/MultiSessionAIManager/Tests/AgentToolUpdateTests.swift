@@ -151,10 +151,85 @@ import Testing
         }
         #expect(AgentToolVersionProbe.command(for: .claude)
             .contains("$HOME/.local/share/claude/versions"))
-        #expect(AgentToolVersionProbe.command(for: .codex)
-            .contains("$HOME/.codex/packages/standalone"))
+        // Codex's own install is a launcher in ~/.local/bin that leads to a
+        // file of the account's, outside any package manager's tree. The rule
+        // used to end in `[ -d ~/.codex ] || [ ! -d ~/.codex ]`, true for every
+        // Codex found anywhere, so each npm install had two owners and read
+        // "ambiguous": the app never offered to update one.
+        let codex = AgentToolVersionProbe.command(for: .codex)
+        #expect(codex.contains(#"case "$(resolve_path "$native_path")" in */node_modules/*) false ;;"#))
+        #expect(!codex.contains(#"[ ! -d "$HOME/.codex" ]"#))
+        // Only Antigravity, which has no fixed launcher, takes whichever one was found.
+        let fallback = #"if [ ! -x "$native_path" ] && [ -n "$tool_path" ]; then native_path="$tool_path"; fi"#
+        #expect(!codex.contains(fallback))
+        #expect(!AgentToolVersionProbe.command(for: .claude).contains(fallback))
+        #expect(AgentToolVersionProbe.command(for: .antigravity).contains(fallback))
         #expect(AgentToolVersionProbe.command(for: .antigravity)
             .contains("[ -x \"$native_path\" ]"))
+    }
+
+    @Test func npmOwnsALauncherByWhereItLeadsNotByItsName() {
+        let codex = AgentToolVersionProbe.command(for: .codex)
+        // A link in ~/.local/bin to npm's launcher is npm's; npm's launcher
+        // pointed at a copy shared by every account is not.
+        #expect(codex.contains("npm root -g"))
+        #expect(codex.contains(#""$(resolve_path "$npm_root/@openai/codex")"/*) owner_path="$tool_path" ;;"#))
+        #expect(codex.contains("*/lib/node_modules/'@openai/codex'/*)"))
+        #expect(codex.contains(#"[ ! -w "$candidate/lib/node_modules" ]"#))
+        #expect(codex.contains("method=npm-shared"))
+        #expect(codex.contains("npm|npm-shared) latest_raw=$(npm view @openai/codex version"))
+        // Antigravity is not an npm package: the question is never put for it.
+        #expect(AgentToolVersionProbe.command(for: .antigravity).contains("if [ -n '' ]; then\n    resolved_tool="))
+    }
+
+    @Test func aSharedInstallIsReadWithItsFolderAndItsNpm() throws {
+        let output = """
+        MSAM_TOOL_BEGIN:codex
+        installed=0.174.0
+        latest=0.175.0
+        method=npm-shared
+        channel=latest
+        path=/home/casey/.npm-global/bin/codex
+        prefix=/usr
+        npm=/usr/bin/npm
+        error=
+        MSAM_TOOL_END:codex
+        """
+        let version = try AgentToolVersionProbe.parse(output, tool: .codex)
+        #expect(version.method == .npmShared)
+        #expect(version.sharedPrefix == "/usr")
+        #expect(version.sharedNPM == "/usr/bin/npm")
+        #expect(version.isUpdateAvailable)
+        #expect(AgentInstallMethod.parse("npm-shared") == .npmShared)
+
+        // The Windows service answers in JSON and knows no shared installs.
+        let windows = try JSONDecoder().decode(AgentToolVersion.self, from: Data(
+            #"{"tool":"codex","installed":"1.0.0","latest":"1.0.0","channel":"latest","method":"npm","executablePath":"C:/x","error":null}"#.utf8))
+        #expect(windows.sharedPrefix == nil && windows.sharedNPM == nil)
+    }
+
+    @Test func theAdministratorsCommandNamesTheSharedCopyAndNothingElse() {
+        func version(_ method: AgentInstallMethod = .npmShared, tool: AgentToolID = .codex,
+                     prefix: String? = "/usr", npm: String? = "/usr/bin/npm") -> AgentToolVersion {
+            .init(tool: tool, installed: "0.174.0", latest: "0.175.0", channel: "latest", method: method,
+                  executablePath: "/usr/local/bin/codex", error: nil, sharedPrefix: prefix, sharedNPM: npm)
+        }
+        #expect(AgentSharedInstallUpdate.command(for: version())
+            == "sudo '/usr/bin/npm' install --global --prefix '/usr' '@openai/codex@latest'")
+        #expect(AgentSharedInstallUpdate.command(for: version(tool: .claude))
+            == "sudo '/usr/bin/npm' install --global --prefix '/usr' '@anthropic-ai/claude-code@latest'")
+        // Only a shared install has one: every other kind is the host service's to update.
+        #expect(AgentSharedInstallUpdate.command(for: version(.npm)) == nil)
+        #expect(AgentSharedInstallUpdate.command(for: version(.native)) == nil)
+        #expect(AgentSharedInstallUpdate.command(for: version(tool: .antigravity)) == nil)
+        // What the host says is a path, or there is no command.
+        #expect(AgentSharedInstallUpdate.command(for: version(prefix: nil)) == nil)
+        #expect(AgentSharedInstallUpdate.command(for: version(prefix: "usr")) == nil)
+        #expect(AgentSharedInstallUpdate.command(for: version(prefix: "/usr\nrm -rf /")) == nil)
+        #expect(AgentSharedInstallUpdate.command(for: version(npm: "npm")) == nil)
+        // And it stays one word however it is spelt.
+        #expect(AgentSharedInstallUpdate.command(for: version(prefix: "/opt/it's shared; reboot"))
+            == #"sudo '/usr/bin/npm' install --global --prefix '/opt/it'\''s shared; reboot' '@openai/codex@latest'"#)
     }
 
     @Test func markerParserIgnoresShellNoiseAndPreservesSpacesInPaths() throws {

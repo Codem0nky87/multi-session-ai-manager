@@ -161,6 +161,59 @@ import Testing
         #expect(flow.sessionsError != nil)
     }
 
+    // MARK: A tool every account on the host shares
+
+    @Test func aSharedInstallIsUpdatedByTheAdministratorsCommandNotByTheHostService() async throws {
+        let host = FakeUpdaterHost(reporting: batch(UUID(), .complete))
+        let installed = InstalledVersion("1.0.0")
+        let (flow, transport) = try await makeFlow(
+            host: host, inventory: [session(.codex, pane: "%1", conversation: "c-1")], shared: installed)
+
+        #expect(flow.sharedInstallCommand == "sudo '/usr/bin/npm' install --global --prefix '/usr' '@openai/codex@latest'")
+        // The host service would only refuse it, so it is never asked.
+        await flow.startUpgrade()
+        guard case .failed = flow.stage else {
+            Issue.record("Expected the host-service route to be refused, got \(flow.stage)")
+            return
+        }
+        #expect(queuedBatches(transport).isEmpty)
+        flow.retry()
+        #expect(flow.stage == .confirming)
+
+        // The administrator's command ran and the host now has the newer version.
+        flow.sharedUpdateStarted()
+        await installed.set("2.0.0")
+        await flow.sharedUpdateEnded()
+
+        #expect(flow.stage == .sessions)
+        #expect(flow.sessions.map(\.paneID) == ["%1"])
+        #expect(queuedBatches(transport).isEmpty)
+
+        // From here it is the ordinary re-launch, which the host service does run.
+        await flow.startRoll()
+        let roll = try #require(queuedBatches(transport).first)
+        #expect(request(roll, transport).contains("TARGET\tdefault\t/tmp/herdr.sock\t%1\t100\tcodex\tc-1"))
+        #expect(!request(roll, transport).contains("\nUPDATE\t"))
+    }
+
+    @Test func aSharedInstallThatDidNotChangeIsNotCalledUpdated() async throws {
+        // A wrong password, a refused sudo, a closed sheet: all leave the old version.
+        let host = FakeUpdaterHost(reporting: batch(UUID(), .complete))
+        let installed = InstalledVersion("1.0.0")
+        let (flow, _) = try await makeFlow(host: host, shared: installed)
+
+        flow.sharedUpdateStarted()
+        await flow.sharedUpdateEnded()
+
+        guard case .failed(let message) = flow.stage else {
+            Issue.record("Expected a failure, got \(flow.stage)")
+            return
+        }
+        #expect(message.contains("still at 1.0.0"))
+        flow.retry()
+        #expect(flow.stage == .confirming)
+    }
+
     // MARK: Fixtures
 
     /// Drive the flow through a completed tool upgrade; returns that batch.
@@ -177,6 +230,7 @@ import Testing
         host: FakeUpdaterHost,
         inventory: [HerdrAgentSnapshot] = [],
         inventoryFails: Bool = false,
+        shared: InstalledVersion? = nil,
         now: @escaping () -> Date = Date.init
     ) async throws -> (AgentUpgradeFlow, FakeSSHTransport) {
         let keyStore = KeyStore(backing: InMemoryKeychain())
@@ -198,8 +252,13 @@ import Testing
         await connection.connect()
         let manager = AgentUpdateManager(connection: connection, dependencies: .init(
             fetchVersion: { tool, _ in
-                .init(tool: tool, installed: "1.0.0", latest: "2.0.0", channel: "latest",
-                      method: .native, executablePath: "/bin/\(tool.rawValue)", error: nil)
+                if let shared {
+                    return .init(tool: tool, installed: await shared.value, latest: "2.0.0", channel: "latest",
+                                 method: .npmShared, executablePath: "/usr/local/bin/\(tool.rawValue)", error: nil,
+                                 sharedPrefix: "/usr", sharedNPM: "/usr/bin/npm")
+                }
+                return .init(tool: tool, installed: "1.0.0", latest: "2.0.0", channel: "latest",
+                             method: .native, executablePath: "/bin/\(tool.rawValue)", error: nil)
             },
             fetchInventory: { _ in
                 if inventoryFails { throw HerdrAgentInventoryError.commandFailed(1) }
@@ -239,6 +298,13 @@ import Testing
               tool: tool, lifecycle: .idle, conversationID: conversation,
               foregroundPID: 100, integrationCurrent: true)
     }
+}
+
+/// What a host's shared copy of a tool reports as its version, as it changes.
+private actor InstalledVersion {
+    private(set) var value: String
+    init(_ value: String) { self.value = value }
+    func set(_ value: String) { self.value = value }
 }
 
 /// The host updater's durable status: the batch it is on, or the last it finished.

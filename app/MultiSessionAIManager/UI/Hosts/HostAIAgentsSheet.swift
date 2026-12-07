@@ -170,6 +170,12 @@ struct HostAIAgentsSheet: View {
                             .foregroundStyle(Theme.textMuted)
                             .textSelection(.enabled)
                     }
+                    if version?.method == .npmShared, let prefix = version?.sharedPrefix {
+                        Text("Shared by every account · installed under \(prefix)")
+                            .font(Theme.mono(10))
+                            .foregroundStyle(Theme.textMuted)
+                            .accessibilityIdentifier("host.ai-agents.shared.\(tool.rawValue)")
+                    }
                 }
                 Spacer()
                 rowAction(tool, installed: installed, updateAvailable: updateAvailable)
@@ -299,6 +305,8 @@ struct AgentUpgradeFlowSheet: View {
     let onFinished: () -> Void
 
     @State private var flow: AgentUpgradeFlow
+    /// The terminal in which an administrator's command runs, while it is open.
+    @State private var administratorCommand: InteractiveCommandSession?
     @Environment(\.dismiss) private var dismiss
 
     init(tool: AgentToolID, connection: HostConnection, manager: AgentUpdateManager,
@@ -333,6 +341,18 @@ struct AgentUpgradeFlowSheet: View {
         }
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(flow.isBusy)
+        .sheet(item: Binding(
+            get: { administratorCommand.map { InteractiveCommandBox(session: $0) } },
+            set: { if $0 == nil { administratorCommand = nil } }
+        ), onDismiss: {
+            // Closed by Done or by a swipe: either way the host says what happened.
+            Task { await flow.sharedUpdateEnded() }
+        }) { box in
+            InteractiveCommandSheet(session: box.session,
+                                    title: "Update \(definition.displayName) for every account") {
+                administratorCommand = nil
+            }
+        }
         .task(id: flow.isBusy) {
             // Stream the durable host status while a step's batch is in flight.
             while !Task.isCancelled, flow.isBusy {
@@ -349,8 +369,13 @@ struct AgentUpgradeFlowSheet: View {
         case .confirming:
             confirmView
         case .upgrading:
-            progressView(title: "Upgrading \(definition.displayName) on the host",
-                         detail: "The host service downloads and verifies the new release. This window stays open until it finishes.")
+            if flow.sharedInstallCommand != nil {
+                progressView(title: "Checking \(definition.displayName) on the host",
+                             detail: "The administrator's command has ended. The host is asked which version is installed now.")
+            } else {
+                progressView(title: "Upgrading \(definition.displayName) on the host",
+                             detail: "The host service downloads and verifies the new release. This window stays open until it finishes.")
+            }
         case .sessions:
             sessionsView
         case .rolling:
@@ -377,23 +402,60 @@ struct AgentUpgradeFlowSheet: View {
                     .font(Theme.mono(14))
                     .foregroundStyle(Theme.accent)
             }
-            Text("Only \(definition.displayName) sessions are affected. Other agents and ordinary panes keep running.")
-                .font(Theme.body(13))
-                .foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
-            Button {
-                Task { await flow.startUpgrade() }
-            } label: {
-                Text("Start Upgrade")
-                    .font(.system(.body, design: .rounded, weight: .semibold))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            if let command = flow.sharedInstallCommand {
+                sharedInstallConfirm(command)
+            } else {
+                Text("Only \(definition.displayName) sessions are affected. Other agents and ordinary panes keep running.")
+                    .font(Theme.body(13))
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                Button {
+                    Task { await flow.startUpgrade() }
+                } label: {
+                    Text("Start Upgrade")
+                        .font(.system(.body, design: .rounded, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.accent)
+                .accessibilityIdentifier("host.agent-upgrade.start")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.accent)
-            .accessibilityIdentifier("host.agent-upgrade.start")
         }
         .padding(Theme.Space.lg)
+    }
+
+    /// The first step for a tool that every account on the host shares. The
+    /// host service may not touch that copy, so the update is an
+    /// administrator's command, shown before it runs and run where sudo can
+    /// ask for the password.
+    @ViewBuilder
+    private func sharedInstallConfirm(_ command: String) -> some View {
+        Text("\(definition.displayName) is installed once on this host, for every account. Updating it needs an administrator, and updates it for everyone there. The command runs in a terminal here; sudo asks for your password in it, and the app does not keep it.")
+            .font(Theme.body(13))
+            .foregroundStyle(Theme.textSecondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal)
+        Text(command)
+            .font(Theme.mono(12))
+            .foregroundStyle(Theme.textPrimary)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Space.sm)
+            .background(Theme.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .accessibilityIdentifier("host.agent-upgrade.shared.command")
+        Button {
+            flow.sharedUpdateStarted()
+            administratorCommand = InteractiveCommandSession(connection: connection, command: command)
+        } label: {
+            Text("Update as Administrator")
+                .font(.system(.body, design: .rounded, weight: .semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Theme.accent)
+        .accessibilityIdentifier("host.agent-upgrade.shared.start")
     }
 
     private func progressView(title: String, detail: String) -> some View {

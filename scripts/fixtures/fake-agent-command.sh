@@ -44,6 +44,8 @@ case "$name" in
     case " $* " in
       *" list -g --depth=0 @openai/codex "*) [ "${MSAM_FAKE_CODEX_OWNER:-npm}" = npm ] ;;
       *" prefix -g "*) printf '%s\n' "${data%/fake}" ;;
+      # Where npm keeps its packages. Older stand-ins could not say.
+      *" root -g "*) [ -n "${MSAM_FAKE_NPM_ROOT:-}" ] || exit 1; printf '%s\n' "$MSAM_FAKE_NPM_ROOT" ;;
       *" install -g @openai/codex@latest "*)
         [ "$(cat "$data/update-fails")" = "0" ] || exit 1
         [ "${MSAM_FAKE_UPDATE_HANG:-no}" != yes ] || sleep 10

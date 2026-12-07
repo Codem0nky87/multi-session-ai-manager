@@ -152,6 +152,22 @@ The software helper runs under the host's SSH account using the Python 3.9+
 runtime already required by host setup. It is uploaded on demand, so these
 controls do not require a metrics daemon update.
 
+### A tool installed once for every account
+
+On a host with several accounts an administrator may install a tool once for
+all of them (`sudo npm install --global --prefix /usr @openai/codex`), with
+each account's own launcher pointing at that copy. The app shows such a tool
+with *Shared by every account* and the folder it is installed under.
+
+**Upgrade** then does not ask the host service, which has no right to change
+that copy. It shows the administrator's command and runs it in a terminal in
+the app when you tap **Update as Administrator**: `sudo` asks for your
+password there, the app does not keep it, and the update is for everyone on
+the host. Your account needs to be allowed to use `sudo`. Afterwards the app
+reads the installed version again and, if it is newer, offers the usual
+re-launch of that tool's sessions. Other accounts' sessions keep running the
+old version until they are restarted.
+
 ## Managing plugins
 
 **Manage Hosts → Edit host → Manage plugins** manages Herdr plugins on that

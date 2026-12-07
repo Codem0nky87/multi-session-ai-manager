@@ -279,7 +279,10 @@ final class AgentUpdateManager {
             guard let version = tools.first(where: { $0.tool == tool }),
                   version.isUpdateAvailable,
                   version.method != .ambiguous,
-                  version.method != .unknown else {
+                  version.method != .unknown,
+                  // A shared install is an administrator's to update; the
+                  // host service would only refuse the request.
+                  version.method != .npmShared else {
                 throw AgentUpdateManagerError.toolNotUpdateable(tool)
             }
             let service = try requireService()
@@ -351,7 +354,8 @@ final class AgentUpdateManager {
                 guard let version = tools.first(where: { $0.tool == tool }),
                       version.isUpdateAvailable,
                       version.method != .ambiguous,
-                      version.method != .unknown else {
+                      version.method != .unknown,
+                      version.method != .npmShared else {
                     throw AgentUpdateManagerError.toolNotUpdateable(tool)
                 }
             }

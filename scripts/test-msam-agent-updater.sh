@@ -7,6 +7,8 @@ TEST_ROOT=
 
 cleanup() {
   if [ -n "$TEST_ROOT" ] && [ -d "$TEST_ROOT" ]; then
+    # A case may have made a folder read-only to stand for a shared install.
+    chmod -R u+w -- "$TEST_ROOT" 2>/dev/null || :
     rm -rf -- "$TEST_ROOT"
   fi
 }
@@ -292,8 +294,9 @@ assert_contains "$("$UPDATER" status)" "failed_update"
 # as the native updater.
 new_host
 export MSAM_FAKE_CODEX_OWNER=none
-mkdir -p "$HOME/.local/bin" "$HOME/.codex/packages/standalone"
-ln -s "$TEST_ROOT/bin/codex" "$HOME/.local/bin/codex"
+mkdir -p "$HOME/.local/bin" "$HOME/.codex/packages/standalone/bin"
+cp "$TEST_ROOT/bin/fake-agent-command" "$HOME/.codex/packages/standalone/bin/codex"
+ln -s "$HOME/.codex/packages/standalone/bin/codex" "$HOME/.local/bin/codex"
 seed_agent %1 idle claude claude-1 101
 seed_agent %2 "done" codex codex-2 102
 seed_agent %3 idle agy agy-3 103
@@ -308,8 +311,9 @@ assert_contains "$("$UPDATER" status)" "failed_update"
 # A hidden standalone install and a visible package-manager install are still
 # ambiguous. PATH precedence must not silently choose which copy to update.
 new_host
-mkdir -p "$HOME/.local/bin" "$HOME/.codex/packages/standalone"
-ln -s "$TEST_ROOT/bin/codex" "$HOME/.local/bin/codex"
+mkdir -p "$HOME/.local/bin" "$HOME/.codex/packages/standalone/bin"
+cp "$TEST_ROOT/bin/fake-agent-command" "$HOME/.codex/packages/standalone/bin/codex"
+ln -s "$HOME/.codex/packages/standalone/bin/codex" "$HOME/.local/bin/codex"
 seed_agent %1 idle claude claude-1 101
 seed_agent %2 "done" codex codex-2 102
 seed_agent %3 idle agy agy-3 103
@@ -320,6 +324,73 @@ log=$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")
 assert_not_contains "$log" "npm install"
 assert_not_contains "$log" "agent prompt"
 assert_contains "$("$UPDATER" status)" "failed_update"
+
+# A launcher that only looks like the vendor's own install: it sits where the
+# vendor puts it, but leads out of the home folder into a copy shared by every
+# account. The vendor's installer would replace that link with a private copy,
+# so it is not run.
+new_host
+export MSAM_FAKE_CODEX_OWNER=none
+rm "$TEST_ROOT/bin/codex"
+mkdir -p "$HOME/.local/bin" "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin"
+cp "$TEST_ROOT/bin/fake-agent-command" "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin/codex"
+ln -s "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin/codex" "$HOME/.local/bin/codex"
+seed_agent %1 idle claude claude-1 101
+seed_agent %2 "done" codex codex-2 102
+seed_agent %3 idle agy agy-3 103
+batch=10000000-0000-4000-8000-000000000017
+write_request "$batch"
+submit_and_run "$batch"
+log=$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")
+assert_contains "$log" "codex --version"
+assert_not_contains "$log" "curl"
+assert_not_contains "$log" "npm install"
+assert_not_contains "$log" "agent prompt"
+assert_contains "$("$UPDATER" status)" "failed_update"
+
+# The same shared copy reached through npm's own launcher name, while npm
+# still lists a private copy that nothing runs any more. Updating the private
+# copy would put npm's launcher back and undo the sharing for this account.
+new_host
+export MSAM_FAKE_NPM_ROOT="$TEST_ROOT/lib/node_modules"
+mkdir -p "$MSAM_FAKE_NPM_ROOT/@openai/codex/bin" "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin"
+cp "$TEST_ROOT/bin/fake-agent-command" "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin/codex"
+rm "$TEST_ROOT/bin/codex"
+ln -s "$TEST_ROOT/shared/lib/node_modules/@openai/codex/bin/codex" "$TEST_ROOT/bin/codex"
+# Shared means this account cannot write there.
+chmod 555 "$TEST_ROOT/shared/lib/node_modules"
+seed_agent %1 idle claude claude-1 101
+seed_agent %2 "done" codex codex-2 102
+seed_agent %3 idle agy agy-3 103
+batch=10000000-0000-4000-8000-000000000018
+write_request "$batch"
+submit_and_run "$batch"
+log=$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")
+assert_not_contains "$log" "npm install"
+assert_not_contains "$log" "agent prompt"
+assert_contains "$("$UPDATER" status)" "failed_update"
+assert_file_contains "$MSAM_AGENT_UPDATER_STATE_DIR/worker.log" "shared by every account"
+unset MSAM_FAKE_NPM_ROOT
+
+# npm's package reached through a link in another folder (made so that a
+# service with a short PATH finds the tool) is still npm's to update.
+new_host
+export MSAM_FAKE_NPM_ROOT="$TEST_ROOT/lib/node_modules"
+mkdir -p "$MSAM_FAKE_NPM_ROOT/@openai/codex/bin" "$TEST_ROOT/links"
+cp "$TEST_ROOT/bin/fake-agent-command" "$MSAM_FAKE_NPM_ROOT/@openai/codex/bin/codex"
+rm "$TEST_ROOT/bin/codex"
+ln -s "$MSAM_FAKE_NPM_ROOT/@openai/codex/bin/codex" "$TEST_ROOT/links/codex"
+export PATH="$TEST_ROOT/links:$PATH"
+seed_agent %1 idle claude claude-1 101
+seed_agent %2 "done" codex codex-2 102
+seed_agent %3 idle agy agy-3 103
+batch=10000000-0000-4000-8000-000000000019
+write_request "$batch"
+submit_and_run "$batch"
+log=$(cat "$MSAM_UPDATER_TEST_DATA/commands.log")
+assert_contains "$log" "npm install -g @openai/codex@latest"
+assert_file_contains "$MSAM_AGENT_UPDATER_STATE_DIR/worker.log" "updated codex using npm from 0.153.1 to 0.153.2"
+unset MSAM_FAKE_NPM_ROOT
 
 # A vendor channel that tries to move backwards is rejected before rolling any
 # session, even when the installer itself exits successfully.

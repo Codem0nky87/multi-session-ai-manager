@@ -192,6 +192,34 @@ locations require administrator attention. External update, inspection,
 signature, and Herdr operations have worker-side wall-clock limits. The worker
 must observe a strictly newer version before it reaches the rolling boundary.
 
+Who owns a launcher is decided by where it leads, through every link, and not
+by what folder it sits in. The app's probe (`AgentToolVersionProbe`, in the
+account's login shell) and the worker (in the service's shorter `PATH`) often
+find different launchers for the same tool, so both apply the same rules:
+
+- **npm owns it** when it leads into npm's own copy of the package
+  (`npm root -g`). A link to that launcher from `~/.local/bin`, made so the
+  service finds the tool, is npm's too.
+- **The vendor's own Codex install** is the `~/.local/bin` launcher only when
+  it leads to a file of the account's, outside any `node_modules`. The probe
+  used to count every Codex found anywhere as native, which gave each npm
+  install two owners: it read "ambiguous" and was never offered an update.
+- **A shared install** is one copy for every account, in an npm tree the
+  account cannot write to (`/usr/lib/node_modules`), whatever launcher leads
+  to it and whatever private copy npm still lists. The worker never updates
+  it, and never runs the vendor's installer over a launcher that leads to it
+  (that would replace the link with a private copy and undo the sharing for
+  that account). The probe reports it as `npm-shared`, with the folder it
+  lives under and the npm that manages it.
+
+A shared install is updated by an administrator. The guided upgrade shows the
+command (`AgentSharedInstallUpdate`: `sudo <npm> install --global --prefix
+<folder> <package>@latest`) and runs it in a terminal sheet, where `sudo`
+asks for the password itself; the app neither sees nor keeps it, and the host
+service is given no root. When the sheet closes, the version is read from the
+host again: only a newer one moves the flow on to the ordinary re-launch of
+that tool's sessions, which the worker does run.
+
 The host phase progression is:
 
 ```text
@@ -228,8 +256,11 @@ native install only. A refusal leaves the agent idle in the same process, so
 the worker's next command is `/exit` and the conversation comes back through
 `herdr agent start … --resume`, which is also what Claude Code's message
 advises. The worker does not switch Remote Control off, which Claude Code
-offers only through an interactive panel, and does not switch it on again for
-the resumed conversation.
+offers only through an interactive panel. It does not need to: run against a
+real session with Remote Control connected (Claude Code 2.1.337, 2026-12-07),
+the refusal, the `/exit` and the resume took ten seconds, and the resumed
+conversation came up with Remote Control connected again by Claude Code's own
+doing.
 Restore calls use only the registry-owned arguments and stop after three failed
 attempts. An ordinary pane can never become a target because it has no valid,
 current supported-agent identity.

@@ -11,6 +11,10 @@ enum AgentInstallMethod: String, Codable, Sendable {
     case homebrew
     case homebrewCask = "homebrew-cask"
     case npm
+    /// One copy for every account on the host, in an npm tree this account
+    /// cannot write to (`/usr/lib/node_modules`). Only an administrator
+    /// updates it; the host service never does.
+    case npmShared = "npm-shared"
     case pnpm
     case bun
     case native
@@ -22,6 +26,7 @@ enum AgentInstallMethod: String, Codable, Sendable {
         case "brew", "homebrew": .homebrew
         case "cask", "homebrew-cask": .homebrewCask
         case "npm": .npm
+        case "npm-shared": .npmShared
         case "pnpm": .pnpm
         case "bun": .bun
         case "native", "standalone": .native
@@ -35,6 +40,7 @@ enum AgentInstallMethod: String, Codable, Sendable {
         case .homebrew: "Homebrew"
         case .homebrewCask: "Homebrew cask"
         case .npm: "npm"
+        case .npmShared: "Shared npm install"
         case .pnpm: "pnpm"
         case .bun: "Bun"
         case .native: "Native"
@@ -52,6 +58,10 @@ struct AgentToolVersion: Equatable, Codable, Sendable {
     let method: AgentInstallMethod
     let executablePath: String?
     let error: String?
+    /// For a shared npm install: the folder it lives under (`/usr`) and the
+    /// npm that manages it. Nil for every other kind of install.
+    var sharedPrefix: String? = nil
+    var sharedNPM: String? = nil
 
     var isUpdateAvailable: Bool {
         guard let installed, let latest else { return false }
@@ -256,8 +266,8 @@ enum AgentToolVersionProbe {
     static func command(for tool: AgentToolID) -> String {
         let definition = AgentToolRegistry.definition(for: tool)
         let packages: (brew: String, node: String) = switch tool {
-        case .claude: ("claude-code", "@anthropic-ai/claude-code")
-        case .codex: ("codex", "@openai/codex")
+        case .claude: ("claude-code", AgentSharedInstallUpdate.package(for: tool) ?? "")
+        case .codex: ("codex", AgentSharedInstallUpdate.package(for: tool) ?? "")
         case .antigravity: ("antigravity", "")
         }
         let nativeLookup = switch tool {
@@ -272,13 +282,32 @@ enum AgentToolVersionProbe {
         case .claude:
             #"[ -x "$native_path" ] && [ -d "$HOME/.local/share/claude/versions" ]"#
         case .codex:
-            #"[ -x "$native_path" ] && { [ -d "$HOME/.codex/packages/standalone" ] || [ -d "$HOME/.codex" ] || [ ! -d "$HOME/.codex" ]; }"#
+            // The vendor's install is a launcher in ~/.local/bin that leads to
+            // a file of the account's own, outside any package manager's tree.
+            // This used to be true for every Codex found anywhere, which read
+            // each npm install as two owners: "ambiguous", and never updated.
+            #"[ -x "$native_path" ] && case "$(resolve_path "$native_path")" in */node_modules/*) false ;; "$HOME"/*|"$(resolve_path "$HOME")"/*) true ;; *) false ;; esac"#
         case .antigravity:
             #"[ -x "$native_path" ] || [ -x "$HOME/.gemini/antigravity-cli/bin/agy" ] || [ -x "$HOME/.gemini/antigravity-cli/bin/antigravity" ]"#
         }
+        // Antigravity has no fixed launcher, so whichever one was found is
+        // its native one. Claude Code and Codex are native only at theirs.
+        let nativeFallback = tool == .antigravity
+            ? #"if [ ! -x "$native_path" ] && [ -n "$tool_path" ]; then native_path="$tool_path"; fi"#
+            : ":"
 
         return #"""
         set +e
+        # Where a launcher leads, through every link.
+        resolve_path() {
+          for resolver in /bin/realpath /usr/bin/realpath; do
+            if [ -x "$resolver" ]; then
+              "$resolver" -- "$1" 2>/dev/null || printf '%s\n' "$1"
+              return 0
+            fi
+          done
+          readlink -f -- "$1" 2>/dev/null || printf '%s\n' "$1"
+        }
         extract_version() {
           printf '%s\n' "$1" | grep -Eo 'v?[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?' | head -n 1 | sed 's/^v//'
         }
@@ -313,9 +342,9 @@ enum AgentToolVersionProbe {
         channel=
         error=
         native_path="$HOME/.local/bin/\#(definition.executable)"
-        if [ ! -x "$native_path" ] && [ -n "$tool_path" ]; then
-          native_path="$tool_path"
-        fi
+        \#(nativeFallback)
+        shared_prefix=
+        shared_npm=
         if [ -z "$tool_path" ]; then
           error='not installed'
         else
@@ -324,7 +353,7 @@ enum AgentToolVersionProbe {
           owner=
           owner_path=
           if \#(nativeOwnershipCheck); then
-            owner_count=$((owner_count + 1)); owner=native; owner_path="$tool_path"
+            owner_count=$((owner_count + 1)); owner=native; owner_path="$native_path"
           fi
           if [ -n '\#(packages.brew)' ] && command -v brew >/dev/null 2>&1 && brew list --formula --versions \#(packages.brew) >/dev/null 2>&1; then
             owner_count=$((owner_count + 1)); owner=homebrew
@@ -342,7 +371,35 @@ enum AgentToolVersionProbe {
           fi
           if [ -n '\#(packages.node)' ] && command -v npm >/dev/null 2>&1 && npm list -g --depth=0 \#(packages.node) >/dev/null 2>&1; then
             owner_count=$((owner_count + 1)); owner=npm
-            owner_path="$(npm prefix -g 2>/dev/null)/bin/\#(definition.executable)"
+            # npm owns the launcher if it leads into npm's own copy of the
+            # package, whatever folder the launcher sits in.
+            npm_root=$(npm root -g 2>/dev/null || :)
+            if [ -n "$npm_root" ] && [ -d "$npm_root/\#(packages.node)" ]; then
+              case "$(resolve_path "$tool_path")" in
+                "$(resolve_path "$npm_root/\#(packages.node)")"/*) owner_path="$tool_path" ;;
+                *) owner_path= ;;
+              esac
+            else
+              owner_path="$(npm prefix -g 2>/dev/null)/bin/\#(definition.executable)"
+            fi
+          fi
+          # One copy for every account, in an npm tree this account cannot
+          # write to. That is what runs, whatever private copy npm still lists.
+          if [ -n '\#(packages.node)' ]; then
+            resolved_tool=$(resolve_path "$tool_path")
+            case "$resolved_tool" in
+              */lib/node_modules/'\#(packages.node)'/*)
+                candidate=${resolved_tool%%/lib/node_modules/'\#(packages.node)'/*}
+                if [ -n "$candidate" ] && [ ! -w "$candidate/lib/node_modules" ]; then
+                  shared_prefix=$candidate
+                  if [ -x "$candidate/bin/npm" ]; then
+                    shared_npm="$candidate/bin/npm"
+                  else
+                    shared_npm=$(command -v npm 2>/dev/null || :)
+                  fi
+                fi
+                ;;
+            esac
           fi
           if [ -n '\#(packages.node)' ] && command -v pnpm >/dev/null 2>&1 && pnpm list -g --depth=0 \#(packages.node) >/dev/null 2>&1; then
             owner_count=$((owner_count + 1)); owner=pnpm
@@ -352,7 +409,10 @@ enum AgentToolVersionProbe {
             owner_count=$((owner_count + 1)); owner=bun
             owner_path="$(bun pm bin -g 2>/dev/null)/\#(definition.executable)"
           fi
-          if [ "$owner_count" -gt 1 ]; then
+          if [ -n "$shared_prefix" ]; then
+            method=npm-shared
+            [ -n "$shared_npm" ] || error='npm was not found for the shared install'
+          elif [ "$owner_count" -gt 1 ]; then
             method=ambiguous
             error='installation owner is ambiguous'
           elif [ "$owner_count" -eq 1 ]; then
@@ -369,7 +429,7 @@ enum AgentToolVersionProbe {
           case "$method" in
             homebrew) latest_raw=$(brew info --formula --json=v2 \#(packages.brew) 2>/dev/null | sed -nE 's/.*"(stable|version)"[[:space:]]*:[[:space:]]*"([^"]+)".*/\2/p' | head -n 1) ;;
             homebrew-cask) latest_raw=$(brew info --cask --json=v2 \#(packages.brew) 2>/dev/null | sed -nE 's/.*"(stable|version)"[[:space:]]*:[[:space:]]*"([^"]+)".*/\2/p' | head -n 1) ;;
-            npm) latest_raw=$(npm view \#(packages.node) version 2>/dev/null | head -n 1) ;;
+            npm|npm-shared) latest_raw=$(npm view \#(packages.node) version 2>/dev/null | head -n 1) ;;
             pnpm) latest_raw=$(pnpm view \#(packages.node) version 2>/dev/null | head -n 1) ;;
             bun) latest_raw=$(bun pm view \#(packages.node) version 2>/dev/null | head -n 1) ;;
             native) latest_raw=$(\#(nativeLookup)) ;;
@@ -391,6 +451,8 @@ enum AgentToolVersionProbe {
         printf 'method=%s\n' "$method"
         printf 'channel=%s\n' "$channel"
         printf 'path=%s\n' "$tool_path"
+        printf 'prefix=%s\n' "$shared_prefix"
+        printf 'npm=%s\n' "$shared_npm"
         printf 'error=%s\n' "$error"
         printf '%s\n' 'MSAM_TOOL_END:\#(tool.rawValue)'
         """#
@@ -406,7 +468,7 @@ enum AgentToolVersionProbe {
             throw AgentToolVersionProbeError.missingMarkers(tool)
         }
 
-        let allowed = Set(["installed", "latest", "method", "channel", "path", "error"])
+        let allowed = Set(["installed", "latest", "method", "channel", "path", "prefix", "npm", "error"])
         var fields: [String: String] = [:]
         for line in lines[(beginIndex + 1)..<endIndex] {
             let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -430,7 +492,9 @@ enum AgentToolVersionProbe {
             channel: nonEmpty(fields["channel"]),
             method: AgentInstallMethod.parse(methodValue),
             executablePath: nonEmpty(fields["path"]),
-            error: nonEmpty(fields["error"])
+            error: nonEmpty(fields["error"]),
+            sharedPrefix: nonEmpty(fields["prefix"]),
+            sharedNPM: nonEmpty(fields["npm"])
         )
     }
 
